@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Erasr AI · Quotation Intelligence</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  <script>try{document.documentElement.dataset.theme=localStorage.getItem('erasr-theme')||'dark'}catch(e){document.documentElement.dataset.theme='dark'}</script>
+</head>
+<body class="erasr-body">
+  <div class="demo-ribbon"><span>LIVE CLIENT DEMO</span><strong>Simulated data · No external messages are sent</strong><a href="/partscheck-demo" target="_blank">Open PartsCheck simulator ↗</a></div>
+  <header class="app-header">
+    <a class="brand" href="/"><span class="brand-mark"><i></i><i></i></span><span><b>erasr</b><small>Quotation Intelligence</small></span></a>
+    <nav class="top-tabs" aria-label="Quote stages">
+      <button class="tab active" data-stage="QUOTES">Quotes <span id="count-quotes">0</span></button>
+      <button class="tab" data-stage="PRICED">Priced <span id="count-priced">0</span></button>
+      <button class="tab" data-stage="COMPLETED">Completed <span id="count-completed">0</span></button>
+    </nav>
+    <div class="header-actions"><a class="icon-btn supply-button" href="/supply" target="_blank" title="Supply and restock">↻<span class="coming-badge supply-label">STOCK</span></a><a class="icon-btn" href="/inventory" target="_blank" title="Inventory browser">▦</a><button class="icon-btn voice-button" id="voice-agent-button" title="Voice agent setup">☎<span class="coming-badge">SOON</span></button><button class="icon-btn mail-button" id="email-agent-button" title="Gmail agent" aria-label="Open Gmail agent">✉<span id="email-agent-badge" class="mail-badge hidden">0</span></button><button class="icon-btn" id="theme-button" title="Switch to light mode" aria-label="Switch to light mode" aria-pressed="false"><span id="theme-icon">☼</span></button><button class="icon-btn" id="settings-button" title="Pricing settings">⚙</button><div class="user-avatar">MS</div></div>
+  </header>
+
+  <main class="workspace">
+    <section class="page-heading">
+      <div><p class="eyebrow">AUTOMOTIVE QUOTATIONS</p><h1 id="page-title">Incoming quotes</h1><p id="page-subtitle">Fetch and qualify new requests from connected channels.</p></div>
+      <div class="primary-actions"><button class="button secondary" id="create-quote-button"><span>＋</span> Create new quote</button><button class="button primary" id="fetch-button"><span>↻</span> Fetch &amp; filter quotes</button></div>
+    </section>
+
+    <section class="metric-strip">
+      <article><span class="metric-icon mint">↳</span><div><small>ACTIVE REQUESTS</small><strong id="metric-active">0</strong></div></article>
+      <article><span class="metric-icon blue">◷</span><div><small>DUE WITHIN 24H</small><strong id="metric-due">0</strong></div></article>
+      <article><span class="metric-icon amber">!</span><div><small>NEEDS ATTENTION</small><strong id="metric-attention">0</strong></div></article>
+      <article><span class="metric-icon purple">A$</span><div><small>READY VALUE</small><strong id="metric-value">A$0</strong></div></article>
+    </section>
+
+    <section class="board">
+      <aside class="quote-pane">
+        <div class="filters"><label class="search"><span>⌕</span><input id="search-input" placeholder="Search repairer, VIN or vehicle"></label><select id="source-filter"><option value="">All sources</option><option>PartsCheck</option><option>Email</option><option>Phone</option><option>Message</option><option>Voice</option></select></div>
+        <div class="list-caption"><span id="list-count">0 requests</span><select id="sort-select"><option value="deadline">Deadline</option><option value="newest">Newest first</option><option value="value">Highest value</option></select></div>
+        <div id="quote-list" class="quote-list"><div class="empty-list">No requests in this stage.</div></div>
+      </aside>
+      <section id="detail-pane" class="detail-pane">
+        <div class="welcome-state">
+          <div class="welcome-orbit"><span>✦</span></div><p class="eyebrow">ERASR AI WORKSPACE</p><h2>Select a quote to begin</h2><p>Every candidate, fitment decision, price and action is backed by the fictional demo dataset.</p>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <div class="modal-backdrop hidden" id="workflow-modal">
+    <div class="workflow-modal"><button class="modal-close" data-close="workflow-modal">×</button><div class="workflow-glow">✦</div><p class="eyebrow">ERASR AUTOMATION</p><h2 id="workflow-title">Working through requests</h2><p id="workflow-copy">Reading source records and applying your configured rules.</p><div class="workflow-steps" id="workflow-steps"></div><div class="progress-track"><i id="workflow-progress"></i></div><button class="button primary hidden" id="workflow-done">View results</button></div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="manual-quote-modal">
+    <form class="small-modal manual-quote-modal" id="manual-quote-form">
+      <button type="button" class="modal-close" data-close="manual-quote-modal">×</button>
+      <p class="eyebrow">PHONE &amp; MESSAGE INTAKE</p><h2>Create a new quote</h2>
+      <p>Enter a request received outside PartsCheck or email. Erasr will run the same catalogue, fitment and inventory filter before showing it in Quotes.</p>
+      <div class="manual-grid">
+        <label>Source<select name="source"><option>Phone</option><option>Message</option></select></label>
+        <label>Customer / repairer<input name="repairer" required placeholder="Example: Melbourne Auto Repairs"></label>
+        <label>Vehicle year <small>Optional with lookup</small><input name="vehicle_year" type="number" min="1950" max="2030" placeholder="2018"></label>
+        <label>Make <small>Optional with lookup</small><input name="vehicle_make" placeholder="Toyota"></label>
+        <label>Model <small>Optional with lookup</small><input name="vehicle_model" placeholder="Corolla"></label>
+        <label>Transmission<select name="transmission"><option value="">Not supplied</option><option value="automatic">Automatic</option><option value="manual">Manual</option></select></label>
+        <label>Registration<input name="registration" placeholder="ABC123"></label>
+        <label>Registration state<select name="registration_state"><option value="">Select if using rego</option><option>VIC</option><option>NSW</option><option>QLD</option><option>SA</option><option>WA</option><option>TAS</option><option>NT</option><option>ACT</option></select></label>
+        <label>VIN <small>No state needed</small><input name="vin" placeholder="17-character VIN"></label>
+        <label>Engine<input name="engine" placeholder="1.8L petrol"></label>
+      </div>
+      <div class="identifier-rule"><strong>Required vehicle identifier</strong><span>Enter a VIN, or enter registration plus its Australian state. Year, make and model will be filled by the simulated lookup when omitted.</span></div>
+      <div class="section-heading manual-parts-heading"><h3>Requested parts</h3><button type="button" class="button small ghost" id="add-manual-part">Add part</button></div>
+      <div id="manual-parts" class="manual-parts"></div>
+      <label>Call / message notes<textarea name="note" rows="3" placeholder="Customer context or urgency"></textarea></label>
+      <button class="button primary" type="submit">Create &amp; run availability filter</button>
+    </form>
+  </div>
+
+  <div class="drawer-backdrop hidden" id="settings-drawer">
+    <aside class="drawer"><div class="drawer-header"><div><p class="eyebrow">OWNER CONTROLS</p><h2>Pricing settings</h2></div><button class="modal-close" data-close="settings-drawer">×</button></div><p class="muted">These rules apply to the fictional company data used in this demonstration.</p>
+      <form id="settings-form" class="settings-form"><label>Default markup %<input name="default_markup" type="number" step="0.1"></label><label>Minimum margin %<input name="minimum_margin" type="number" step="0.1"></label><label>GST rate %<input name="gst_rate" type="number" step="0.1"></label><label>Delivery fee A$<input name="delivery_fee" type="number" step="0.01"></label><button class="button primary" type="submit">Save pricing rules</button></form>
+      <div class="danger-zone"><h3>Reset demonstration</h3><p>Restores all 12 source requests, prices, statuses and audit events.</p><input id="reset-confirmation" placeholder='Type “RESET DEMO”'><button class="button danger" id="reset-button">Reset all demo data</button></div>
+    </aside>
+  </div>
+
+  <div class="drawer-backdrop hidden" id="email-drawer">
+    <aside class="drawer email-drawer"><div class="drawer-header"><div><p class="eyebrow">GMAIL + GEMINI</p><h2>Email quotation agent</h2></div><button class="modal-close" data-close="email-drawer">×</button></div>
+      <p class="muted">Read new quote requests, extract vehicle and parts data, and prepare clarification drafts when details are missing.</p>
+      <div class="integration-status" id="integration-status"></div>
+      <div class="email-agent-actions"><button class="button primary" id="gmail-sync-button">Sync Gmail inbox</button><button class="button secondary" id="sample-complete-button">Try complete sample</button><button class="button ghost" id="sample-missing-button">Try missing-info sample</button><button class="button ghost" id="sample-spam-button">Try spam sample</button></div>
+      <div class="agent-safety"><strong>Approval-safe workflow</strong><p>Inbox sync uses read-only message retrieval. Clarifications and quote responses default to Gmail drafts. Real sending requires <code>GMAIL_DELIVERY_MODE=send</code> and the existing owner confirmation.</p></div>
+      <div class="email-counts" id="email-counts"></div>
+      <div class="section-heading email-history-heading"><h3>Recent email decisions</h3><button class="button small ghost" id="refresh-email-agent">Refresh</button></div>
+      <div id="email-agent-list" class="email-agent-list"><div class="empty-list">No emails processed yet.</div></div>
+      <div class="configuration-help"><h3>Connect the demo mailbox</h3><ol><li>Copy <code>.env.example</code> to <code>.env</code>.</li><li>Add the Gmail address and a dedicated Google App Password.</li><li>Add <code>GEMINI_API_KEY</code> for live AI extraction.</li><li>Restart the Flask app, then sync this panel.</li></ol><p>Never paste credentials into the browser or source code.</p></div>
+    </aside>
+  </div>
+
+  <div class="drawer-backdrop hidden" id="unavailable-parts-drawer">
+    <aside class="drawer unavailable-parts-drawer"><div class="drawer-header"><div><p class="eyebrow">SEPARATE HOLDING AREA</p><h2>Unavailable parts</h2></div><button class="modal-close" data-close="unavailable-parts-drawer">×</button></div>
+      <p class="muted">Parts that are not sold or have been marked unavailable are kept out of the active pricing list. Their reason and audit history are preserved.</p>
+      <div class="holding-guidance"><i>i</i><span><strong>Out-of-stock parts stay in the main quote.</strong> They can still be checked across warehouses, replenished or confirmed from a shelf check.</span></div>
+      <div id="unavailable-parts-list" class="unavailable-parts-list"></div>
+    </aside>
+  </div>
+
+  <div class="drawer-backdrop hidden" id="voice-drawer">
+    <aside class="drawer email-drawer"><div class="drawer-header"><div><p class="eyebrow">RETELL VOICE INTAKE</p><h2>Voice quotation agent <span class="soon-label">Coming soon</span></h2></div><button class="modal-close" data-close="voice-drawer">×</button></div>
+      <p class="muted">Receive quotation requests by phone, collect the vehicle and requested parts, then send a structured intake into the same Erasr workflow.</p>
+      <div id="voice-status" class="voice-status"></div>
+      <div class="agent-safety"><strong>Disabled by default</strong><p>The local demo cannot receive Retell calls directly. Activation requires a public HTTPS URL, your Retell agent ID and a private shared intake token.</p></div>
+      <button class="button primary" id="voice-sample-button">Simulate completed voice call</button>
+      <div class="section-heading email-history-heading"><h3>Recent voice decisions</h3><button class="button small ghost" id="refresh-voice-agent">Refresh</button></div><div id="voice-list" class="email-agent-list"></div>
+      <div class="configuration-help"><h3>Retell setup prepared</h3><ol><li>Add the environment settings shown in <code>.env.example</code>.</li><li>Expose Erasr using a secure public HTTPS tunnel or deployment.</li><li>Add a Retell Custom Function named <code>submit_quote_request</code>.</li><li>POST to the displayed intake endpoint with header <code>X-Erasr-Voice-Token</code>.</li><li>Enable only after a test call succeeds.</li></ol></div>
+    </aside>
+  </div>
+
+  <div class="modal-backdrop hidden" id="price-modal"><form class="small-modal" id="price-form"><button type="button" class="modal-close" data-close="price-modal">×</button><p class="eyebrow">MANUAL OVERRIDE</p><h2>Adjust customer price</h2><input type="hidden" name="line_id"><label>New unit price (A$)<input name="price" type="number" step="0.01" min="0" required></label><label>Reason for change<textarea name="reason" rows="3" required placeholder="Required for the audit trail"></textarea></label><div class="margin-preview" id="margin-preview"></div><button class="button primary" type="submit">Apply price override</button></form></div>
+  <div class="modal-backdrop hidden" id="unavailable-modal"><form class="small-modal" id="unavailable-form"><button type="button" class="modal-close" data-close="unavailable-modal">×</button><p class="eyebrow">PARTIAL QUOTE RECORD</p><h2>Confirm part is unavailable</h2><p>This part will not be priced, but it will remain attached to the request and appear in the audit history as not supplied.</p><input type="hidden" name="line_id"><label>Reason<textarea name="reason" rows="3" required placeholder="Example: Physical stock check confirmed zero units"></textarea></label><button class="button primary" type="submit">Keep record & mark unavailable</button></form></div>
+  <div class="modal-backdrop hidden" id="available-modal"><form class="small-modal" id="available-form"><button type="button" class="modal-close" data-close="available-modal">×</button><p class="eyebrow">PHYSICAL STOCK CHECK</p><h2>Confirm this part is available</h2><p id="available-copy">Update the fictional inventory from a physical shelf check and return this line to the selectable quote list.</p><input type="hidden" name="line_id"><label>Physically confirmed quantity<input name="confirmed_quantity" type="number" min="1" step="1" required></label><label>Shelf check / stock reference<textarea name="note" rows="3" required placeholder="Example: Bay A3 checked by Sam — 2 units on shelf"></textarea></label><button class="button primary" type="submit">Update stock & make available</button></form></div>
+  <div class="modal-backdrop hidden" id="warehouse-modal"><div class="small-modal warehouse-modal"><button type="button" class="modal-close" data-close="warehouse-modal">×</button><p class="eyebrow">MULTI-WAREHOUSE AVAILABILITY</p><div id="warehouse-modal-content"><h2>Checking branch inventory…</h2></div></div></div>
+  <div class="modal-backdrop hidden" id="approval-modal"><div class="small-modal"><button class="modal-close" data-close="approval-modal">×</button><div class="confirm-icon">✓</div><p class="eyebrow">FINAL OWNER CHECK</p><h2>Approve and send response?</h2><p>No real message will be sent. This will update only the linked demo source record.</p><div id="approval-summary" class="approval-summary"></div><label class="confirm-check"><input type="checkbox" id="approval-check"> I have reviewed the vehicle, parts, stock and pricing.</label><button class="button primary" id="approval-button" disabled>Confirm approval & send</button></div></div>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

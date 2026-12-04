@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+erasr_demo.sqlite3
+erasr_demo.sqlite3-*
+.pytest_cache/
+.env
+.env.*
+!.env.example
+gmail_connection_pw.txt
+erasr_server.log
+*.log
+.render/

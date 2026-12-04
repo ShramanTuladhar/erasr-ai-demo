@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: erasr-ai-demo
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --workers 1 --threads 4 --timeout 120 --bind 0.0.0.0:$PORT app:app
+    healthCheckPath: /api/health
+    envVars:
+      - key: ERASR_FLASK_DB
+        value: /tmp/erasr_demo.sqlite3
+      - key: GMAIL_DELIVERY_MODE
+        value: draft
+      - key: RETELL_ENABLED
+        value: "false"
