@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS source_lines (
 CREATE TABLE IF NOT EXISTS catalogue_parts (
   part_number TEXT PRIMARY KEY, description TEXT NOT NULL, category TEXT NOT NULL,
   make TEXT NOT NULL, model TEXT NOT NULL, year_from INTEGER NOT NULL, year_to INTEGER NOT NULL,
-  transmission TEXT, position TEXT, restriction_note TEXT NOT NULL, evidence_source TEXT NOT NULL
+  transmission TEXT, position TEXT, restriction_note TEXT NOT NULL, evidence_source TEXT NOT NULL,
+  part_type TEXT NOT NULL DEFAULT 'Aftermarket'
 );
 CREATE TABLE IF NOT EXISTS inventory (
   id INTEGER PRIMARY KEY AUTOINCREMENT, part_number TEXT NOT NULL REFERENCES catalogue_parts(part_number),
@@ -127,6 +128,9 @@ def initialise():
             conn.execute("ALTER TABLE quote_lines ADD COLUMN verification_note TEXT NOT NULL DEFAULT ''")
         if "verified_at" not in columns:
             conn.execute("ALTER TABLE quote_lines ADD COLUMN verified_at TEXT")
+        catalogue_columns = {item["name"] for item in conn.execute("PRAGMA table_info(catalogue_parts)").fetchall()}
+        if "part_type" not in catalogue_columns:
+            conn.execute("ALTER TABLE catalogue_parts ADD COLUMN part_type TEXT NOT NULL DEFAULT 'Aftermarket'")
         source_columns = {item["name"] for item in conn.execute("PRAGMA table_info(source_requests)").fetchall()}
         if "registration_state" not in source_columns:
             conn.execute("ALTER TABLE source_requests ADD COLUMN registration_state TEXT")

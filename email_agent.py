@@ -21,6 +21,7 @@ import urllib.request
 import uuid
 
 from database import connection, row, rows
+from part_dictionary import extract_parts, recognise_part
 from vehicle_lookup import normalise_state, resolve_vehicle_details
 
 
@@ -100,8 +101,13 @@ def _normalise_extraction(data):
             quantity = max(1, int(part.get("quantity") or 1))
         except (TypeError, ValueError):
             quantity = 1
+        recognition = recognise_part(description, _clean(part.get("position")))
         result["parts"].append({"description": description.lower(), "quantity": quantity,
-                                "position": _clean(part.get("position")), "requested_ref": _clean(part.get("requested_ref"))})
+                                "position": recognition["position"], "requested_ref": _clean(part.get("requested_ref")),
+                                "normalised_description": recognition["canonical"],
+                                "recognition_confidence": recognition["confidence"],
+                                "recognition_label": recognition["confidence_label"],
+                                "recognition_review_required": recognition["review_required"]})
     return result
 
 
@@ -115,6 +121,7 @@ def _gemini_extract(subject, body):
 Return only facts in the email. Do not guess missing vehicle or fitment details.
 Normalise transmission to automatic, manual, or hybrid. For headlights and mirrors, identify left/right position.
 Extract the Australian registration state separately as VIC, NSW, QLD, SA, WA, TAS, NT or ACT.
+For every requested part, preserve the customer's original part wording in description, including abbreviations.
 
 SUBJECT: {subject}
 EMAIL:
@@ -137,22 +144,18 @@ def _fallback_extract(subject, body):
     models = [("Corolla", r"\bcorolla\b"), ("Hilux", r"\bhilux\b"), ("RAV4", r"\brav\s*4\b"),
               ("3", r"\bmazda\s*3\b"), ("i30", r"\bi\s*30\b")]
     model = next((name for name, pattern in models if re.search(pattern, lower)), None)
-    transmission = next((value for value in ["automatic", "manual", "hybrid"] if value in lower), None)
+    if re.search(r"\b(?:automatic|auto|a/t|at)\b", lower):
+        transmission = "automatic"
+    elif re.search(r"\b(?:manual|man|m/t|mt)\b", lower):
+        transmission = "manual"
+    else:
+        transmission = "hybrid" if "hybrid" in lower else None
     vin_match = re.search(r"\b(?:vin\s*[:#-]?\s*)?([A-HJ-NPR-Z0-9]{17})\b", text, re.I)
     reg_match = re.search(r"\b(?:rego|registration|reg)\s*[:#-]?\s*([A-Z0-9-]{3,10})\b", text, re.I)
     state_match = re.search(r"\b(VIC|VICTORIA|NSW|NEW SOUTH WALES|QLD|QUEENSLAND|SA|SOUTH AUSTRALIA|WA|WESTERN AUSTRALIA|TAS|TASMANIA|NT|NORTHERN TERRITORY|ACT|AUSTRALIAN CAPITAL TERRITORY)\b", text, re.I)
     engine_match = re.search(r"\b(\d\.\d\s*[Ll](?:\s+(?:petrol|diesel|hybrid))?)\b", text, re.I)
-    parts = []
-    patterns = [("radiator", r"\bradiator\b"), ("cooling fan", r"\b(?:cooling|radiator|condenser)\s+fan\b"),
-                ("condenser", r"\bcondenser\b"), ("headlight", r"\b(?:headlight|headlamp)\b"), ("mirror", r"\bmirror\b")]
-    for description, pattern in patterns:
-        match = re.search(pattern, lower)
-        if not match:
-            continue
-        nearby = lower[max(0, match.start()-18):match.end()+18]
-        position = "left" if "left" in nearby or "lh" in nearby else "right" if "right" in nearby or "rh" in nearby else None
-        full_description = f"{position} {description}" if position else description
-        parts.append({"description": full_description, "quantity": 1, "position": position, "requested_ref": None})
+    parts = [{"description": item["original"], "quantity": item["quantity"], "position": item["position"],
+              "requested_ref": None} for item in extract_parts(text)]
     return _normalise_extraction({"repairer": None, "vehicle_make": make, "vehicle_model": model,
                                   "vehicle_year": int(year_match.group(1)) if year_match else None,
                                   "vin": vin_match.group(1).upper() if vin_match else None,
@@ -167,15 +170,15 @@ def analyse_email(subject, body):
         extracted = _gemini_extract(subject, body)
         if extracted:
             resolved = resolve_vehicle_details(extracted)
-            return resolved, "Gemini + simulated vehicle lookup" if resolved.get("vehicle_lookup_source") else "Gemini"
+            return resolved, "Gemini + vehicle lookup" if resolved.get("vehicle_lookup_source") else "Gemini"
     except Exception as exc:
         extracted = _fallback_extract(subject, body)
         resolved = resolve_vehicle_details(extracted)
-        lookup = " + simulated vehicle lookup" if resolved.get("vehicle_lookup_source") else ""
+        lookup = " + vehicle lookup" if resolved.get("vehicle_lookup_source") else ""
         return resolved, f"Deterministic fallback{lookup} (Gemini error: {type(exc).__name__})"
     extracted = _fallback_extract(subject, body)
     resolved = resolve_vehicle_details(extracted)
-    return resolved, "Deterministic fallback + simulated vehicle lookup" if resolved.get("vehicle_lookup_source") else "Deterministic fallback"
+    return resolved, "Deterministic extraction + vehicle lookup" if resolved.get("vehicle_lookup_source") else "Deterministic extraction"
 
 
 def required_information(extracted):
@@ -187,7 +190,8 @@ def required_information(extracted):
     parts = extracted.get("parts") or []
     if not parts:
         missing.append("requested parts")
-    if any(any(word in p["description"] for word in ["headlight", "headlamp", "mirror"]) and not p.get("position") for p in parts):
+    if any(recognise_part(p["description"], p.get("position"))["category"] in {"headlight", "tail light", "fog light", "indicator", "mirror"}
+           and not recognise_part(p["description"], p.get("position"))["position"] for p in parts):
         missing.append("left/right part position")
     return missing
 
@@ -199,7 +203,7 @@ def classify_email(subject, body, extracted):
     quote_signals = bool(extracted.get("parts")) or bool(extracted.get("vehicle_make") or extracted.get("vehicle_model"))
     if any(term in text for term in suspicious) and not quote_signals:
         return "SPAM"
-    if not quote_signals and not any(term in text for term in ["radiator", "headlight", "headlamp", "cooling fan", "mirror", "vehicle", "vin", "rego"]):
+    if not quote_signals and not extract_parts(text) and not any(term in text for term in ["vehicle", "vin", "rego", "registration"]):
         return "UNRELATED"
     return "QUOTE_REQUEST"
 
@@ -217,9 +221,9 @@ Thanks for your quotation request. Before we can confirm fitment and pricing, co
 Once received, we’ll continue the quotation.
 
 Kind regards,
-Erasr Demonstration Parts
+Erasr Parts
 
-DEMO NOTE: This draft was prepared by Erasr AI and should be reviewed before sending."""
+This draft was prepared by Erasr AI and should be reviewed before sending."""
     return subject, body
 
 
@@ -292,8 +296,9 @@ def _insert_source_request(conn, extracted, sender_name, sender_email, subject, 
        extracted.get("registration"), extracted.get("registration_state"), extracted.get("engine"), extracted.get("transmission"), now.isoformat(),
        (now + timedelta(hours=24)).isoformat(), f"Subject: {subject}\nFrom: {sender_email}\n\n{body}\n\nVehicle data source: {extracted.get('vehicle_lookup_source') or 'supplied directly'}"))
     for part in extracted["parts"]:
+        recognition = recognise_part(part["description"], part.get("position"))
         conn.execute("INSERT INTO source_lines(source_request_id,description,quantity,position,requested_ref) VALUES(?,?,?,?,?)",
-                     (cursor.lastrowid, part["description"], part["quantity"], part.get("position"), part.get("requested_ref")))
+                     (cursor.lastrowid, part["description"], part["quantity"], recognition["position"], part.get("requested_ref")))
     return cursor.lastrowid
 
 
@@ -458,16 +463,16 @@ def inject_sample(kind="complete"):
         sender_name, sender_email = "Promotions", "spam@example.invalid"
     elif kind == "missing":
         subject = "QUOTE REQUEST — Corolla radiator"
-        body = "Hi, could you please quote a radiator for our Toyota Corolla? Rego DEM018. Thanks, Casey"
-        sender_name, sender_email = "Casey at Demo Repairs", "casey@example.invalid"
+        body = "Hi, could you please quote a radiator for our Toyota Corolla? Rego RCH218. Thanks, Casey"
+        sender_name, sender_email = "Casey at Richmond Repairs", "casey@example.invalid"
     else:
-        subject = "QUOTE REQUEST — 2018 Corolla cooling parts"
+        subject = "QUOTE REQUEST — 2018 Corolla RAD + LH H/L"
         body = """Hi team,
-Please quote one radiator and one left headlight for a 2018 Toyota Corolla automatic, 1.8L petrol.
-Registration: DEM018, VIC. VIN: JTDDEM018CR000001.
-Regards, Casey at Demo Repairs"""
-        sender_name, sender_email = "Casey at Demo Repairs", "casey@example.invalid"
-    record, _ = ingest_email(sender_name, sender_email, subject, body, f"<sample-{uuid.uuid4()}@erasr.demo>", None, False)
+Please quote 1 x RAD and 1 x LH H/L for a 2018 Toyota Corolla auto, 1.8L petrol.
+Registration: RCH218, VIC. VIN: JTD18CORLA0000001.
+Regards, Casey at Richmond Repairs"""
+        sender_name, sender_email = "Casey at Richmond Repairs", "casey@example.invalid"
+    record, _ = ingest_email(sender_name, sender_email, subject, body, f"<sample-{uuid.uuid4()}@erasr.local>", None, False)
     return _serialise_message(record)
 
 
@@ -491,7 +496,7 @@ def handle_approved_quote(quote_id, response):
     message = row("""SELECT em.* FROM email_messages em JOIN source_requests s ON s.id=em.source_request_id
                      JOIN quotes q ON q.source_request_id=s.id WHERE q.id=?""", (quote_id,))
     if not message:
-        return {"action": "SIMULATED_ONLY", "message": "This was not a live Gmail-originated request."}
+        return {"action": "LOCAL_RECORD", "message": "This quotation did not originate from Gmail."}
     lines = "\n".join(f"• {line['description']}: {line['part_number']} / {line['sku']} — A${line['price_ex_gst']:.2f} ex GST"
                       for line in response["lines"])
     unavailable = "\n".join(f"• {line['description']}: not supplied — {line['reason']}"
@@ -511,7 +516,7 @@ Total inc. GST: A${response['total']:.2f}
 {response.get('employee_note') or ''}
 
 Kind regards,
-Erasr Demonstration Parts"""
+Erasr Parts"""
     subject = f"Quotation {response['quote_number']} — {message['subject']}"
     config = configuration()
     if not config["gmail_configured"]:

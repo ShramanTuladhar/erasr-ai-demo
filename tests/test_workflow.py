@@ -13,6 +13,7 @@ os.environ["GEMINI_API_KEY"] = ""
 from app import create_app  # noqa: E402
 from database import connection, row, rows  # noqa: E402
 import email_agent  # noqa: E402
+import services  # noqa: E402
 from email_agent import ingest_email  # noqa: E402
 from seed_data import reset_demo_data  # noqa: E402
 
@@ -60,11 +61,15 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertIn(b'id="available-form"', erasr_page)
         self.assertIn(b'id="warehouse-modal"', erasr_page)
         self.assertIn(b'id="unavailable-parts-drawer"', erasr_page)
+        self.assertIn(b'DUE WITHIN 30 MIN', erasr_page)
+        self.assertIn(b'TOTAL VALUE QUOTED', erasr_page)
+        self.assertNotIn(b'Mark unavailable', erasr_page)
+        self.assertNotIn(b'CUSTOMER RULE', erasr_page)
         self.assertIn(b'href="/inventory"', erasr_page)
         self.assertIn(b"Supplier Portal", self.client.get("/partscheck-demo").data)
         self.assertIn(b"Inventory browser", self.client.get("/inventory").data)
         self.assertIn(b"Supply & Restock", self.client.get("/supply").data)
-        self.assertEqual(self.client.get("/api/health").get_json()["mode"], "SIMULATED")
+        self.assertEqual(self.client.get("/api/health").get_json()["mode"], "PROTOTYPE")
 
     def test_inventory_and_quote_exports(self):
         inventory = self.client.get("/api/inventory").get_json()["data"]
@@ -84,6 +89,9 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertEqual(row("SELECT COUNT(*) count FROM source_requests WHERE source='Email'")["count"], 4)
         self.assertGreaterEqual(row("SELECT COUNT(*) count FROM catalogue_parts")["count"], 20)
         self.assertGreaterEqual(row("SELECT COUNT(*) count FROM warehouse_stock")["count"], 60)
+        seeded_vins = rows("SELECT vin FROM source_requests WHERE vin IS NOT NULL")
+        self.assertTrue(seeded_vins)
+        self.assertTrue(all(len(item["vin"]) == 17 and "DEMO" not in item["vin"] for item in seeded_vins))
 
     def test_fetch_imports_12_and_is_idempotent(self):
         first = self.post("/api/fetch")
@@ -99,8 +107,9 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertEqual(quote["processing_status"], "AWAITING_VERIFICATION")
         lines = rows("SELECT * FROM quote_lines WHERE quote_id=? ORDER BY id", (quote["id"],))
         self.assertTrue(any(line["line_status"] == "READY" for line in lines))
-        self.assertTrue(all(line["adjusted_price"] is None for line in lines))
-        self.assertEqual(quote["total"], 0)
+        ready = [line for line in lines if line["line_status"] == "READY"]
+        self.assertTrue(all(line["adjusted_price"] is not None for line in ready))
+        self.assertGreater(quote["total"], 0)
 
     def test_five_item_demo_separates_not_sold_from_out_of_stock(self):
         self.post("/api/fetch")
@@ -110,7 +119,8 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertEqual(len([line for line in lines if line["line_status"] == "READY"]), 3)
         self.assertEqual(len([line for line in lines if line["line_status"] == "OUT_OF_STOCK"]), 1)
         not_sold = next(line for line in lines if line["line_status"] == "NOT_SOLD")
-        self.assertEqual(not_sold["description"], "complete engine")
+        self.assertEqual(not_sold["description"], "ENG")
+        self.assertEqual(services.category_for(not_sold["description"]), "complete engine")
         self.assertEqual(not_sold["included"], 0)
         self.assertIn("Not sold by this business", not_sold["resolution_note"])
 
@@ -142,7 +152,7 @@ class ErasrWorkflowTests(unittest.TestCase):
 
     def test_manual_phone_quote_runs_same_prepricing_filter(self):
         result = self.post("/api/quotes/manual", {
-            "source": "Phone", "repairer": "Melbourne Demo Repairs", "vehicle_year": 2018,
+            "source": "Phone", "repairer": "Melbourne Repairs", "vehicle_year": 2018,
             "vehicle_make": "Toyota", "vehicle_model": "Corolla", "transmission": "automatic",
             "registration": "CALL18", "registration_state": "VIC", "parts": [
                 {"description": "radiator", "quantity": 1, "position": ""},
@@ -154,7 +164,8 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertEqual(source["source"], "Phone")
         self.assertEqual(quote["stage"], "QUOTES")
         self.assertTrue(rows("SELECT * FROM quote_lines WHERE quote_id=? AND line_status='READY'", (quote["id"],)))
-        self.assertFalse(rows("SELECT * FROM quote_lines WHERE quote_id=? AND adjusted_price IS NOT NULL", (quote["id"],)))
+        self.assertTrue(all(line["adjusted_price"] is not None for line in rows(
+            "SELECT * FROM quote_lines WHERE quote_id=? AND line_status='READY'", (quote["id"],))))
 
     def test_processing_uses_catalogue_fitment_erp_and_pricing(self):
         _, result = self.fetch_and_process()
@@ -164,7 +175,7 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertEqual(lines[0]["candidate_part_number"], "RAD-AUTO-001")
         self.assertEqual(lines[0]["sku"], "ERP-RAD-AUTO-001")
         self.assertEqual(lines[0]["fitment_status"], "CHECKS_PASSED")
-        self.assertEqual(lines[0]["adjusted_price"], 150.0)
+        self.assertEqual(lines[0]["adjusted_price"], 132.0)
 
     def test_customer_specific_pricing_changes_the_same_part(self):
         self.fetch_and_process()
@@ -172,7 +183,7 @@ class ErasrWorkflowTests(unittest.TestCase):
         premium = self.quote_for_external_id("EM-9301")
         standard_price = row("SELECT adjusted_price FROM quote_lines WHERE quote_id=? AND candidate_part_number='RAD-AUTO-001'", (standard["id"],))["adjusted_price"]
         premium_price = row("SELECT adjusted_price FROM quote_lines WHERE quote_id=? AND candidate_part_number='RAD-AUTO-001'", (premium["id"],))["adjusted_price"]
-        self.assertEqual(standard_price, 150.0)
+        self.assertEqual(standard_price, 132.0)
         self.assertEqual(premium_price, 142.0)
 
     def test_priced_line_exposes_latest_cost_and_market_list_price(self):
@@ -182,7 +193,26 @@ class ErasrWorkflowTests(unittest.TestCase):
         radiator = next(line for line in detail["lines"] if line["candidate_part_number"] == "RAD-AUTO-001")
         self.assertEqual(radiator["latest_cost"], 120.0)
         self.assertEqual(radiator["list_price"], 200.0)
-        self.assertEqual(radiator["adjusted_price"], 150.0)
+        self.assertEqual(radiator["adjusted_price"], 132.0)
+        self.assertIn(radiator["part_type"], ("Genuine", "Aftermarket"))
+        self.assertTrue(radiator["availability_note"])
+        self.assertTrue(radiator["commercial_notes"])
+        self.assertGreater(detail["rebate_percent"], 0)
+        self.assertTrue(detail["location"])
+
+    def test_part_can_be_flagged_for_attention_and_cleared(self):
+        self.fetch_and_process()
+        quote = self.quote_for_external_id("PC-48021")
+        line = row("SELECT * FROM quote_lines WHERE quote_id=? AND line_status='READY' ORDER BY id", (quote["id"],))
+        self.post(f"/api/quotes/{quote['id']}/lines/{line['id']}/attention", {"needs_attention": True})
+        flagged = row("SELECT verification_status FROM quote_lines WHERE id=?", (line["id"],))
+        self.assertEqual(flagged["verification_status"], "NEEDS_ATTENTION")
+        dashboard = self.client.get("/api/dashboard").get_json()["data"]
+        card = next(item for item in dashboard["quotes"] if item["id"] == quote["id"])
+        self.assertGreater(card["unresolved_count"], 0)
+        self.post(f"/api/quotes/{quote['id']}/lines/{line['id']}/attention", {"needs_attention": False})
+        cleared = row("SELECT verification_status FROM quote_lines WHERE id=?", (line["id"],))
+        self.assertEqual(cleared["verification_status"], "PENDING")
 
     def test_cost_plus_price_is_capped_at_market_list_price(self):
         with connection() as conn:
@@ -309,11 +339,11 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.fetch_and_process()
         quote = self.quote_for_external_id("PC-48021")
         line = row("SELECT * FROM quote_lines WHERE quote_id=? AND candidate_part_number='RAD-AUTO-001'", (quote["id"],))
-        result = self.post(f"/api/quotes/{quote['id']}/price", {"line_id": line["id"], "price": 145, "reason": "Melbourne demo negotiation"})
+        result = self.post(f"/api/quotes/{quote['id']}/price", {"line_id": line["id"], "price": 125, "reason": "Melbourne customer negotiation"})
         self.assertLess(result["totals"]["total"], quote["total"])
         event = row("SELECT message FROM events WHERE quote_id=? AND event_type='PRICE_OVERRIDE'", (quote["id"],))
-        self.assertIn("A$150.00 to A$145.00", event["message"])
-        self.assertIn("Melbourne demo negotiation", event["message"])
+        self.assertIn("A$132.00 to A$125.00", event["message"])
+        self.assertIn("Melbourne customer negotiation", event["message"])
 
     def test_unresolved_line_can_be_explicitly_excluded(self):
         self.fetch_and_process()
@@ -330,7 +360,7 @@ class ErasrWorkflowTests(unittest.TestCase):
         rejected = self.client.post(f"/api/quotes/{quote['id']}/approve-send", json={"confirmed": False})
         self.assertEqual(rejected.status_code, 400)
         response = self.post(f"/api/quotes/{quote['id']}/approve-send", {"confirmed": True})
-        self.assertEqual(response["status"], "SENT (DEMO)")
+        self.assertEqual(response["status"], "SENT")
         source = row("SELECT * FROM source_requests WHERE external_id='PC-48021'")
         other = row("SELECT * FROM source_requests WHERE external_id='PC-48022'")
         self.assertEqual(source["status"], "RESPONDED")
@@ -358,7 +388,7 @@ class ErasrWorkflowTests(unittest.TestCase):
         dashboard = fresh.get("/api/dashboard").get_json()["data"]
         saved = next(q for q in dashboard["quotes"] if q["id"] == quote["id"])
         self.assertEqual(saved["stage"], "COMPLETED")
-        self.assertEqual(saved["owner_status"], "SENT_DEMO")
+        self.assertEqual(saved["owner_status"], "SENT")
 
     def test_return_to_priced_preserves_audit_history(self):
         self.fetch_and_process()
@@ -373,7 +403,7 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.fetch_and_process()
         denied = self.client.post("/api/reset", json={"confirmation": "no"})
         self.assertEqual(denied.status_code, 400)
-        self.post("/api/reset", {"confirmation": "RESET DEMO"})
+        self.post("/api/reset", {"confirmation": "RESET WORKSPACE"})
         self.assertEqual(row("SELECT COUNT(*) count FROM quotes")["count"], 0)
         self.assertEqual(row("SELECT COUNT(*) count FROM source_requests WHERE status='NEW'")["count"], 12)
 
@@ -394,13 +424,29 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertEqual(live["transmission"], "automatic")
         self.assertEqual(row("SELECT COUNT(*) count FROM source_lines WHERE source_request_id=?", (live["id"],))["count"], 2)
 
+    def test_shorthand_email_is_translated_before_catalogue_matching(self):
+        record, _ = ingest_email(
+            "Shortcut Smash", "shortcuts@example.invalid", "QUOTE REQUEST — RAD + LH H/L",
+            "2018 Toyota Corolla auto. Rego SHD018, VIC. Need 1 x RAD, 1 x LH H/L and A/C COND.",
+            "<shortcuts@example.invalid>", create_external_draft=False,
+        )
+        self.assertEqual(record["status"], "READY_TO_IMPORT")
+        self.post("/api/fetch")
+        quote = row("SELECT * FROM quotes WHERE source_request_id=?", (record["source_request_id"],))
+        detail = self.client.get(f"/api/quotes/{quote['id']}").get_json()["data"]
+        self.assertEqual([line["normalised_description"] for line in detail["lines"]],
+                         ["radiator", "left headlight", "condenser"])
+        self.assertEqual([line["position"] for line in detail["lines"]], [None, "left", None])
+        self.assertTrue(all(line["recognition_percent"] >= 89 for line in detail["lines"]))
+
     def test_missing_email_creates_clarification_draft_not_quote(self):
         message = self.post("/api/email-agent/sample", {"kind": "missing"})
         self.assertEqual(message["status"], "CLARIFICATION_READY_LOCAL")
         self.assertIsNone(message["source_request_id"])
         self.assertIn("registration state", message["missing_fields"])
         self.assertNotIn("vehicle year", message["missing_fields"])
-        self.assertIn("DEMO NOTE", message["clarification_body"])
+        self.assertIn("reviewed before sending", message["clarification_body"])
+        self.assertNotIn("DEMO", message["clarification_body"])
 
     def test_vin_without_year_is_accepted_and_enriched(self):
         record, _ = ingest_email("VIN Customer", "vin@example.invalid", "QUOTE REQUEST — radiator",

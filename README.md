@@ -2,6 +2,8 @@
 
 A local, fictional end-to-end demonstration of automotive quotation automation. It includes a supplier-channel simulator, intake automation, catalogue and fitment checks, ERP-style inventory matching, customer pricing, employee review, explicit owner approval, and a simulated response written back to the source record.
 
+The shared deterministic part-language dictionary recognises 400+ common workshop terms and abbreviations across PartsCheck, email, phone, message and voice intake. Customer wording such as `LH H/L`, `RAD`, `A/C COND`, `D/S MIRROR` and `LHF GUARD` is preserved beside the normalised product name and a confidence score. Low- or medium-confidence interpretations stay visible for employee review and are never a fitment guarantee.
+
 ## Start the demo
 
 On Windows, double-click `Start Erasr Demo.cmd`.
@@ -40,7 +42,7 @@ The browser URL works only while `python app.py` (or the launcher window) remain
 python -m unittest discover -s tests -v
 ```
 
-The automated suite covers launch, seed data, idempotent intake, real catalogue/fitment/ERP/pricing logic, incompatibilities, missing transmission, stock and ERP exceptions, override audit history, owner confirmation, response routing, persistence, return-to-editing and reset.
+The automated suite covers launch, seed data, shorthand translation and confidence scoring, idempotent intake, real catalogue/fitment/ERP/pricing logic, incompatibilities, missing transmission, stock and ERP exceptions, override audit history, owner confirmation, response routing, persistence, return-to-editing and reset.
 
 The header also includes an inventory browser, printable/CSV quotation exports, email triage and a disabled-by-default Retell voice-intake preview.
 

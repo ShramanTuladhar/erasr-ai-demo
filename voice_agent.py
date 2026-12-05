@@ -7,6 +7,7 @@ import uuid
 
 from database import connection, row, rows
 from email_agent import required_information
+from part_dictionary import extract_parts, recognise_part
 from vehicle_lookup import normalise_state, resolve_vehicle_details
 
 
@@ -40,7 +41,9 @@ def _clean(value):
 
 def _normalise_parts(value):
     if isinstance(value, str):
-        value = [item.strip() for item in value.split(",") if item.strip()]
+        detected = extract_parts(value)
+        value = [{"description": item["original"], "quantity": item["quantity"], "position": item["position"]}
+                 for item in detected] if detected else [item.strip() for item in value.split(",") if item.strip()]
     parts = []
     for item in value or []:
         if isinstance(item, str):
@@ -50,8 +53,13 @@ def _normalise_parts(value):
             quantity = item.get("quantity") or 1
             position = item.get("position")
         if description:
+            recognition = recognise_part(str(description), _clean(position))
             parts.append({"description": str(description).strip().lower(), "quantity": max(1, int(quantity)),
-                          "position": _clean(position), "requested_ref": None})
+                          "position": recognition["position"], "requested_ref": None,
+                          "normalised_description": recognition["canonical"],
+                          "recognition_confidence": recognition["confidence"],
+                          "recognition_label": recognition["confidence_label"],
+                          "recognition_review_required": recognition["review_required"]})
     return parts
 
 
@@ -115,7 +123,7 @@ def ingest(payload, sample=False):
 
 
 def inject_sample():
-    return ingest({"args": {"call_id": f"sample-{uuid.uuid4()}", "caller_name": "Jordan at Voice Demo Repairs",
+    return ingest({"args": {"call_id": f"sample-{uuid.uuid4()}", "caller_name": "Jordan at Voice Repairs",
                             "caller_phone": "+61 400 000 000", "vehicle_make": "Toyota",
                             "vehicle_model": "Corolla", "registration": "VOC018", "registration_state": "VIC",
                             "engine": "1.8L petrol", "parts": [{"description": "radiator", "quantity": 1},

@@ -56,5 +56,5 @@ def resolve_vehicle_details(extracted):
     for key, value in profile.items():
         if not resolved.get(key) and value is not None:
             resolved[key] = value
-    resolved["vehicle_lookup_source"] = "Simulated VIN lookup" if vin else f"Simulated {resolved['registration_state']} registration lookup"
+    resolved["vehicle_lookup_source"] = "VIN lookup" if vin else f"{resolved['registration_state']} registration lookup"
     return resolved

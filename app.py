@@ -12,7 +12,7 @@ import voice_agent
 from database import initialise, row
 from seed_data import ensure_warehouse_stock, reset_demo_data
 
-APP_VERSION = "2026.12.05.4"
+APP_VERSION = "2026.12.06.1"
 
 
 def load_local_env():
@@ -81,7 +81,7 @@ def create_app(test_config=None):
 
     @app.get("/api/health")
     def health():
-        return jsonify({"ok": True, "service": "Erasr AI Demo", "mode": "SIMULATED", "version": APP_VERSION})
+        return jsonify({"ok": True, "service": "Erasr AI", "mode": "PROTOTYPE", "version": APP_VERSION})
 
     @app.get("/api/dashboard")
     @api_action
@@ -195,6 +195,12 @@ def create_app(test_config=None):
         services.update_note(quote_id, payload.get("note", ""))
         return services.quote_detail(quote_id)
 
+    @app.post("/api/quotes/<int:quote_id>/lines/<int:line_id>/attention")
+    @api_action
+    def line_attention(quote_id, line_id):
+        payload = request.get_json(force=True)
+        return services.set_line_attention(quote_id, line_id, bool(payload.get("needs_attention")))
+
     @app.post("/api/quotes/<int:quote_id>/finalise")
     @api_action
     def finalise(quote_id):
@@ -263,10 +269,10 @@ def create_app(test_config=None):
     @api_action
     def reset():
         payload = request.get_json(force=True)
-        if payload.get("confirmation") != "RESET DEMO":
-            raise ValueError('Type "RESET DEMO" to confirm the reset.')
+        if payload.get("confirmation") != "RESET WORKSPACE":
+            raise ValueError('Type "RESET WORKSPACE" to confirm the reset.')
         reset_demo_data()
-        return {"message": "Demo data restored to its original state."}
+        return {"message": "Workspace data restored to its original state."}
 
     @app.get("/api/simulator")
     @api_action
