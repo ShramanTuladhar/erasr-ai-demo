@@ -499,9 +499,9 @@ def handle_approved_quote(quote_id, response):
         return {"action": "LOCAL_RECORD", "message": "This quotation did not originate from Gmail."}
     lines = "\n".join(f"• {line['description']}: {line['part_number']} / {line['sku']} — A${line['price_ex_gst']:.2f} ex GST"
                       for line in response["lines"])
-    unavailable = "\n".join(f"• {line['description']}: not supplied — {line['reason']}"
+    unavailable = "\n".join(f"• {line['description']}: {line['status'].replace('_', ' ').title()} — unavailable and not priced — {line['reason']}"
                             for line in response.get("excluded", []))
-    unavailable_section = f"\nRequested items not supplied:\n{unavailable}\n" if unavailable else ""
+    unavailable_section = f"\nUnavailable requested items (not priced):\n{unavailable}\n" if unavailable else ""
     body = f"""Hi {message['sender_name'] or 'there'},
 
 Please find our quotation below:
@@ -524,12 +524,8 @@ Erasr Parts"""
         detail = "Quote email prepared locally; configure Gmail to create the real draft."
     else:
         try:
-            if config["delivery_mode"] == "send":
-                create_action = send_gmail(message["sender_email"], subject, body, message["message_id"])
-                action, detail = "QUOTE_SENT", create_action
-            else:
-                create_action = create_gmail_draft(message["sender_email"], subject, body, message["message_id"])
-                action, detail = "QUOTE_DRAFTED", create_action
+            create_action = send_gmail(message["sender_email"], subject, body, message["message_id"])
+            action, detail = "QUOTE_SENT", create_action
         except Exception as exc:
             action, detail = "QUOTE_READY_LOCAL", f"Gmail delivery failed: {exc}"
     with connection() as conn:

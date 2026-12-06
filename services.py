@@ -134,7 +134,7 @@ def _process_line(conn, quote, source, customer, line, apply_pricing=False):
            "cost":None,"original_price":None,"adjusted_price":None,"override_reason":"",
            "evidence":"No catalogue candidate for the configured vehicle and requested category.","line_status":"UNRESOLVED"}
     if not candidates:
-        empty.update(line_status="NOT_SOLD",evidence="This requested part category is not sold in the configured catalogue range. It has been moved to Unavailable parts for review.")
+        empty.update(line_status="NOT_SOLD",evidence="This requested part category is not sold in the configured catalogue range. It remains in this quote as unavailable and will not be priced.")
         return empty
     evaluated=[]
     for candidate in candidates:
@@ -158,13 +158,15 @@ def _process_line(conn, quote, source, customer, line, apply_pricing=False):
         return base
     base.update(sku=inventory["sku"],stock=inventory["stock"],cost=inventory["cost"],eta=inventory["eta"],
                 evidence=base["evidence"]+" ERP exact reference match.")
-    if apply_pricing:
-        price,rule=_price(conn,customer,inventory)
-        base.update(original_price=float(price),adjusted_price=float(price),
-                    evidence=base["evidence"]+f" Pricing: {rule}.")
     if inventory["stock"]<source_line["quantity"]:
-        base.update(line_status="OUT_OF_STOCK",evidence=base["evidence"]+f" Requested {source_line['quantity']}; available {inventory['stock']}.")
-    else: base.update(line_status="READY")
+        base.update(line_status="OUT_OF_STOCK",original_price=None,adjusted_price=None,
+                    evidence=base["evidence"]+f" Requested {source_line['quantity']}; available {inventory['stock']}. No price applied while unavailable.")
+    else:
+        base.update(line_status="READY")
+        if apply_pricing:
+            price,rule=_price(conn,customer,inventory)
+            base.update(original_price=float(price),adjusted_price=float(price),
+                        evidence=base["evidence"]+f" Pricing: {rule}.")
     return base
 
 
@@ -179,9 +181,8 @@ def _precheck_quote(conn, quote_id):
         assignments=", ".join(f"{key}=?" for key in result)
         not_sold=result["line_status"]=="NOT_SOLD"
         resolution="Not sold by this business — no configured catalogue range" if not_sold else ""
-        conn.execute(f"UPDATE quote_lines SET {assignments},included=?,verification_status=?,verification_note=?,verified_at=?,resolution_note=?,resolved_at=? WHERE id=?",
-                     [*result.values(),0 if not_sold else 1,"REJECTED" if not_sold else "PENDING",resolution,
-                      now_iso() if not_sold else None,resolution,now_iso() if not_sold else None,line["id"]])
+        conn.execute(f"UPDATE quote_lines SET {assignments},included=1,verification_status='PENDING',verification_note=?,verified_at=NULL,resolution_note=?,resolved_at=? WHERE id=?",
+                     [*result.values(),resolution,resolution,now_iso() if not_sold else None,line["id"]])
         if result["line_status"]!="READY": exceptions+=1
     conn.execute("UPDATE quotes SET stage='QUOTES',processing_status='AWAITING_VERIFICATION',processed_at=?,owner_status='NOT_READY' WHERE id=?",
                  (now_iso(),quote_id))
@@ -233,7 +234,7 @@ def verify_quote_lines(quote_id, selected_line_ids):
         customer=conn.execute("SELECT * FROM customers WHERE id=?",(source["customer_id"],)).fetchone()
         lines=conn.execute("""SELECT ql.*,sl.quantity,sl.description FROM quote_lines ql
                               JOIN source_lines sl ON sl.id=ql.source_line_id WHERE ql.quote_id=? ORDER BY ql.id""",(quote_id,)).fetchall()
-        eligible={line["id"] for line in lines if line["included"] and line["line_status"]=="READY"}
+        eligible={line["id"] for line in lines if line["included"] and line["line_status"]=="READY" and line["adjusted_price"] is not None}
         invalid=selected-eligible
         if invalid:
             raise ValueError("One or more selected parts are no longer available. Refresh the quote and verify again.")
@@ -253,16 +254,18 @@ def verify_quote_lines(quote_id, selected_line_ids):
                              (verified_at,inventory["stock"],inventory["eta"],inventory["cost"],original_price,existing_price,verified_line_status,
                               f" Initial human verification approved this line. Current pricing retained; base rule: {rule}.",line["id"]))
             else:
-                reason=("Not selected during initial availability verification" if line["line_status"]=="READY"
-                        else f"Filtered before pricing: {line['line_status'].replace('_',' ').title()}")
-                conn.execute("""UPDATE quote_lines SET included=0,verification_status='REJECTED',verification_note=?,
-                                 verified_at=?,resolution_note=?,resolved_at=? WHERE id=?""",
-                             (reason,verified_at,reason,verified_at,line["id"]))
+                reason=("Employee marked this line unavailable during initial verification" if line["line_status"]=="READY"
+                        else f"Unavailable for pricing: {line['line_status'].replace('_',' ').title()}")
+                unavailable_status="UNAVAILABLE" if line["line_status"]=="READY" else line["line_status"]
+                conn.execute("""UPDATE quote_lines SET included=1,verification_status='UNAVAILABLE',verification_note=?,
+                                 verified_at=?,original_price=NULL,adjusted_price=NULL,override_reason='',line_status=?,
+                                 resolution_note=?,resolved_at=? WHERE id=?""",
+                             (reason,verified_at,unavailable_status,reason,verified_at,line["id"]))
         conn.execute("UPDATE quotes SET stage='PRICED',processing_status='READY_FOR_REVIEW',owner_status='NOT_READY',allow_partial=? WHERE id=?",
                      (1 if len(selected)<len(lines) else 0,quote_id))
         totals=recalculate_quote(conn,quote_id)
-        event(conn,quote_id,"INITIAL_VERIFICATION_APPROVED",f"Human verified {len(selected)} available line(s) for pricing; {len(lines)-len(selected)} line(s) retained as not supplied.")
-        return {"approved":len(selected),"not_supplied":len(lines)-len(selected),"totals":totals}
+        event(conn,quote_id,"INITIAL_VERIFICATION_APPROVED",f"Human verified {len(selected)} priced line(s); {len(lines)-len(selected)} unavailable line(s) moved forward unpriced.")
+        return {"approved":len(selected),"unavailable":len(lines)-len(selected),"not_supplied":len(lines)-len(selected),"totals":totals}
 
 def update_price(quote_id,line_id,price,reason):
     price=money(price)
@@ -279,9 +282,12 @@ def update_price(quote_id,line_id,price,reason):
         customer=conn.execute("SELECT * FROM customers WHERE id=?",(source["customer_id"],)).fetchone()
         above_list=list_price>0 and price>list_price
         status="PRICE_OVERRIDE_REVIEW" if margin<Decimal(str(customer["minimum_margin"])) or above_list else "READY"
-        conn.execute("UPDATE quote_lines SET adjusted_price=?,override_reason=?,line_status=? WHERE id=?",(float(price),reason.strip(),status,line_id))
+        previous_price=line["adjusted_price"] if line["adjusted_price"] is not None else line["original_price"]
+        conn.execute("UPDATE quote_lines SET original_price=COALESCE(original_price,?),adjusted_price=?,override_reason=?,line_status=?,verification_status='PENDING',resolution_note='',resolved_at=NULL WHERE id=?",
+                     (float(price),float(price),reason.strip(),status,line_id))
         totals=recalculate_quote(conn,quote_id)
-        event(conn,quote_id,"PRICE_OVERRIDE",f"Line {line_id} changed from A${line['original_price']:.2f} to A${price:.2f}; reason: {reason.strip()}; latest cost A${cost:.2f}; market list A${list_price:.2f}; margin {margin:.1f}%; list variance {list_discount:.1f}%.")
+        previous_copy=f"A${previous_price:.2f}" if previous_price is not None else "unpriced"
+        event(conn,quote_id,"PRICE_OVERRIDE",f"Line {line_id} changed from {previous_copy} to A${price:.2f}; reason: {reason.strip()}; latest cost A${cost:.2f}; market list A${list_price:.2f}; margin {margin:.1f}%; list variance {list_discount:.1f}%.")
         return {"margin":float(margin),"list_discount":float(list_discount),"latest_cost":float(cost),"list_price":float(list_price),
                 "above_list":above_list,"minimum":customer["minimum_margin"],"warning":status=="PRICE_OVERRIDE_REVIEW","totals":totals}
 
@@ -307,8 +313,10 @@ def confirm_line_unavailable(quote_id,line_id,reason):
         line=conn.execute("""SELECT ql.*,sl.description FROM quote_lines ql JOIN source_lines sl ON sl.id=ql.source_line_id
                              WHERE ql.id=? AND ql.quote_id=?""",(line_id,quote_id)).fetchone()
         if not line: raise ValueError("Quote line not found.")
-        conn.execute("UPDATE quote_lines SET included=0,verification_status='REJECTED',verification_note=?,verified_at=?,resolution_note=?,resolved_at=? WHERE id=?",
-                     (reason,now_iso(),reason,now_iso(),line_id))
+        unavailable_status="UNAVAILABLE" if line["line_status"] in READY else line["line_status"]
+        conn.execute("""UPDATE quote_lines SET included=1,line_status=?,original_price=NULL,adjusted_price=NULL,
+                         verification_status='UNAVAILABLE',verification_note=?,verified_at=?,resolution_note=?,resolved_at=? WHERE id=?""",
+                     (unavailable_status,reason,now_iso(),reason,now_iso(),line_id))
         conn.execute("UPDATE quotes SET allow_partial=1 WHERE id=?",(quote_id,))
         totals=recalculate_quote(conn,quote_id)
         event(conn,quote_id,"PART_CONFIRMED_UNAVAILABLE",f"{line['description']} retained as not supplied; employee reason: {reason}")
@@ -344,14 +352,14 @@ def confirm_line_available(quote_id,line_id,confirmed_quantity,note):
         previous=int(inventory["stock"])
         new_stock=max(previous,confirmed_quantity)
         conn.execute("UPDATE inventory SET stock=?,eta='Ready for dispatch' WHERE id=?",(new_stock,inventory["id"]))
-        original_price=adjusted_price=line["adjusted_price"]
-        pricing_copy=""
-        if quote["stage"]=="PRICED":
+        original_price=adjusted_price=None
+        pricing_copy=" Manual price entry is required before this line can be quoted."
+        if quote["stage"]=="QUOTES":
             source=conn.execute("SELECT * FROM source_requests WHERE id=?",(quote["source_request_id"],)).fetchone()
             customer=conn.execute("SELECT * FROM customers WHERE id=?",(source["customer_id"],)).fetchone()
             price,rule=_price(conn,customer,inventory)
             original_price=adjusted_price=float(price)
-            pricing_copy=f" Pricing restored using {rule}."
+            pricing_copy=f" Initial pricing applied using {rule}."
         checked_at=now_iso()
         conn.execute("""UPDATE quote_lines SET included=1,stock=?,eta='Ready for dispatch',line_status='READY',
                          original_price=?,adjusted_price=?,verification_status='PENDING',verification_note=?,
@@ -368,7 +376,7 @@ def confirm_line_available(quote_id,line_id,confirmed_quantity,note):
                      (line["candidate_part_number"],local_city,{"Melbourne":"VIC","Sydney":"NSW","Brisbane":"QLD"}.get(local_city,"VIC"),new_stock))
         conn.execute("INSERT INTO restock_events(part_number,quantity,previous_stock,new_stock,note,created_at) VALUES(?,?,?,?,?,?)",
                      (line["candidate_part_number"],max(0,new_stock-previous),previous,new_stock,"Physical verification: "+note,checked_at))
-        totals=recalculate_quote(conn,quote_id) if quote["stage"]=="PRICED" else {"subtotal":0,"gst":0,"delivery_fee":0,"total":0}
+        totals=recalculate_quote(conn,quote_id)
         event(conn,quote_id,"PART_CONFIRMED_AVAILABLE",f"{line['description']} confirmed physically available ({confirmed_quantity} unit(s)); inventory updated from {previous} to {new_stock}; reference: {note}.")
         event(conn,None,"INVENTORY_PHYSICAL_CHECK",f"{line['candidate_part_number']} physical count confirmed at {new_stock}; reference: {note}.")
         return {"line_id":line_id,"part_number":line["candidate_part_number"],"previous_stock":previous,
@@ -443,10 +451,13 @@ def select_candidate(quote_id,line_id,part_number):
         inventory=conn.execute("SELECT * FROM inventory WHERE part_number=?",(part_number,)).fetchone()
         if not inventory or not inventory["sku"]: raise ValueError("Candidate has no exact ERP SKU mapping.")
         line_status="READY" if inventory["stock"]>=source_line["quantity"] else "OUT_OF_STOCK"
-        if quote["stage"] in ("QUOTES","PRICED"):
+        if quote["stage"] in ("QUOTES","PRICED") and inventory["stock"]>=source_line["quantity"]:
             price,rule=_price(conn,customer,inventory)
             original_price=adjusted_price=float(price)
             pricing_copy="Pricing: "+rule+"."
+        elif quote["stage"] in ("QUOTES","PRICED"):
+            original_price=adjusted_price=None
+            pricing_copy="No price applied while this product is out of stock."
         else:
             raise ValueError("Candidates can only be changed while verifying or pricing a quote.")
         evidence=explanation+" "+", ".join(checks)+". "+candidate["evidence_source"]+". ERP exact reference match. "+pricing_copy
@@ -460,7 +471,7 @@ def finalise_quote(quote_id, selected_line_ids=None):
     with connection() as conn:
         quote=conn.execute("SELECT * FROM quotes WHERE id=?",(quote_id,)).fetchone()
         if not quote or quote["stage"]!="PRICED": raise ValueError("Only priced drafts can be finalised.")
-        eligible_rows=conn.execute("SELECT * FROM quote_lines WHERE quote_id=? AND included=1 AND line_status IN ('READY','PRICE_OVERRIDE_REVIEW')",(quote_id,)).fetchall()
+        eligible_rows=conn.execute("SELECT * FROM quote_lines WHERE quote_id=? AND included=1 AND line_status IN ('READY','PRICE_OVERRIDE_REVIEW') AND adjusted_price IS NOT NULL",(quote_id,)).fetchall()
         eligible={line["id"] for line in eligible_rows}
         selected=eligible if selected_line_ids is None else {int(value) for value in selected_line_ids}
         if not selected:
@@ -470,16 +481,27 @@ def finalise_quote(quote_id, selected_line_ids=None):
         removed_at=now_iso()
         for line in eligible_rows:
             if line["id"] not in selected:
-                reason="Removed during final priced verification"
-                conn.execute("UPDATE quote_lines SET included=0,verification_note=?,resolution_note=?,resolved_at=? WHERE id=?",
+                reason="Employee marked this line unavailable during final priced verification"
+                conn.execute("""UPDATE quote_lines SET included=1,line_status='UNAVAILABLE',original_price=NULL,adjusted_price=NULL,
+                                 verification_status='UNAVAILABLE',verification_note=?,resolution_note=?,resolved_at=? WHERE id=?""",
                              (reason,reason,removed_at,line["id"]))
-        unresolved=conn.execute("SELECT * FROM quote_lines WHERE quote_id=? AND included=1 AND line_status NOT IN ('READY','PRICE_OVERRIDE_REVIEW')",(quote_id,)).fetchall()
-        if unresolved: raise ValueError("Resolve or explicitly exclude every unresolved line before finalising.")
-        included=conn.execute("SELECT COUNT(*) FROM quote_lines WHERE quote_id=? AND included=1 AND line_status IN ('READY','PRICE_OVERRIDE_REVIEW')",(quote_id,)).fetchone()[0]
+        unavailable_rows=conn.execute("""SELECT * FROM quote_lines WHERE quote_id=? AND
+          NOT (included=1 AND line_status IN ('READY','PRICE_OVERRIDE_REVIEW') AND adjusted_price IS NOT NULL)""",(quote_id,)).fetchall()
+        for line in unavailable_rows:
+            unavailable_status="UNAVAILABLE" if line["line_status"] in READY else line["line_status"]
+            if not line["resolution_note"]:
+                reason=f"Unavailable — {line['line_status'].replace('_',' ').title()}"
+                conn.execute("UPDATE quote_lines SET included=1,line_status=?,verification_status='UNAVAILABLE',resolution_note=?,resolved_at=? WHERE id=?",
+                             (unavailable_status,reason,removed_at,line["id"]))
+            elif unavailable_status!=line["line_status"]:
+                conn.execute("UPDATE quote_lines SET included=1,line_status=?,verification_status='UNAVAILABLE' WHERE id=?",
+                             (unavailable_status,line["id"]))
+        included=conn.execute("SELECT COUNT(*) FROM quote_lines WHERE quote_id=? AND included=1 AND line_status IN ('READY','PRICE_OVERRIDE_REVIEW') AND adjusted_price IS NOT NULL",(quote_id,)).fetchone()[0]
         if not included: raise ValueError("At least one eligible line must remain in the quotation.")
         recalculate_quote(conn,quote_id)
         conn.execute("UPDATE quotes SET stage='COMPLETED',owner_status='AWAITING_OWNER_APPROVAL',finalised_at=? WHERE id=?",(now_iso(),quote_id))
-        event(conn,quote_id,"FINAL_VERIFICATION_APPROVED",f"Employee completed final priced verification for {included} line(s); draft moved to owner approval.")
+        unavailable_count=conn.execute("SELECT COUNT(*) FROM quote_lines WHERE quote_id=? AND adjusted_price IS NULL",(quote_id,)).fetchone()[0]
+        event(conn,quote_id,"FINAL_VERIFICATION_APPROVED",f"Employee completed final verification for {included} priced line(s) and {unavailable_count} unavailable line(s); draft moved to owner approval.")
 
 def return_to_priced(quote_id):
     with connection() as conn:
@@ -498,11 +520,12 @@ def approve_and_send(quote_id,confirmed):
                               WHERE ql.quote_id=? ORDER BY ql.id""",(quote_id,)).fetchall()
         response_lines=[]
         for line in lines:
-            if line["included"] and line["line_status"] in READY:
+            if line["included"] and line["line_status"] in READY and line["adjusted_price"] is not None:
                 response_lines.append({"description":line["description"],"part_number":line["candidate_part_number"],"sku":line["sku"],
                                        "quantity":line["quantity"],"price_ex_gst":line["adjusted_price"],"stock":line["stock"],"eta":line["eta"]})
-        excluded=[{"description":line["description"],"status":"NOT_SUPPLIED",
-                   "reason":line["resolution_note"] or line["evidence"]} for line in lines if not line["included"]]
+        excluded=[{"description":line["description"],"status":line["line_status"],
+                   "reason":line["resolution_note"] or line["evidence"]} for line in lines
+                  if not (line["included"] and line["line_status"] in READY and line["adjusted_price"] is not None)]
         response={"quote_number":quote["quote_number"],"channel":source["source"],"status":"SENT","sent_at":now_iso(),
                   "lines":response_lines,"excluded":excluded,"employee_note":quote["employee_note"],"subtotal":quote["subtotal"],
                   "gst":quote["gst"],"delivery_fee":quote["delivery_fee"],"total":quote["total"],
@@ -601,6 +624,7 @@ def quote_detail(quote_id):
                              LEFT JOIN inventory i ON i.part_number=ql.candidate_part_number WHERE ql.quote_id=? ORDER BY ql.id""",(quote_id,))
     quote["events"]=rows("SELECT * FROM events WHERE quote_id=? ORDER BY id DESC",(quote_id,))
     for line in quote["lines"]:
+        line["quoted"]=bool(line["included"] and line["line_status"] in READY and line["adjusted_price"] is not None)
         recognition=recognise_part(line["requested_description"],line.get("position"))
         line["normalised_description"]=recognition["canonical"]
         line["recognition_confidence"]=recognition["confidence"]
@@ -630,9 +654,9 @@ def quote_detail(quote_id):
 def dashboard_payload():
     quotes=rows("""SELECT q.*,s.source,s.external_id,s.repairer,s.vehicle_make,s.vehicle_model,s.vehicle_year,s.vin,s.registration,s.registration_state,s.required_by,s.received_at,
                   c.name customer_name,(SELECT COUNT(*) FROM quote_lines WHERE quote_id=q.id) part_count,
-                  (SELECT COUNT(*) FROM quote_lines WHERE quote_id=q.id AND line_status IN ('READY','PRICE_OVERRIDE_REVIEW')) priced_count,
+                  (SELECT COUNT(*) FROM quote_lines WHERE quote_id=q.id AND included=1 AND line_status IN ('READY','PRICE_OVERRIDE_REVIEW') AND adjusted_price IS NOT NULL) priced_count,
                   (SELECT COUNT(*) FROM quote_lines WHERE quote_id=q.id AND included=1 AND (line_status NOT IN ('READY','PRICE_OVERRIDE_REVIEW') OR verification_status='NEEDS_ATTENTION')) unresolved_count,
-                  (SELECT COUNT(*) FROM quote_lines WHERE quote_id=q.id AND included=0 AND resolution_note!='') not_supplied_count
+                  (SELECT COUNT(*) FROM quote_lines WHERE quote_id=q.id AND NOT (included=1 AND line_status IN ('READY','PRICE_OVERRIDE_REVIEW') AND adjusted_price IS NOT NULL)) not_supplied_count
                   FROM quotes q JOIN source_requests s ON s.id=q.source_request_id JOIN customers c ON c.id=s.customer_id ORDER BY s.required_by""")
     return {"quotes":quotes,"counts":{"quotes":sum(q["stage"]=="QUOTES" for q in quotes),"priced":sum(q["stage"]=="PRICED" for q in quotes),"completed":sum(q["stage"]=="COMPLETED" for q in quotes)},
             "settings":row("SELECT * FROM company_settings WHERE id=1"),"dictionary":dictionary_stats(),
@@ -668,7 +692,9 @@ def supply_payload():
       ql.resolution_note,ql.resolved_at,COALESCE(i.stock,0) current_stock,i.eta
       FROM quote_lines ql JOIN quotes q ON q.id=ql.quote_id JOIN source_lines sl ON sl.id=ql.source_line_id
       JOIN source_requests s ON s.id=q.source_request_id LEFT JOIN inventory i ON i.part_number=ql.candidate_part_number
-      WHERE ql.included=0 AND ql.resolution_note!='' ORDER BY ql.resolved_at DESC""")
+      WHERE ql.resolution_note!=''
+        AND NOT (ql.included=1 AND ql.line_status IN ('READY','PRICE_OVERRIDE_REVIEW') AND ql.adjusted_price IS NOT NULL)
+      ORDER BY ql.resolved_at DESC""")
     return {"shortages":shortages,"unavailable":unavailable,
             "restock_history":rows("SELECT * FROM restock_events ORDER BY id DESC LIMIT 20"),
             "counts":{"shortages":len(shortages),"out_of_stock":sum((x["stock"] or 0)<=0 for x in shortages),

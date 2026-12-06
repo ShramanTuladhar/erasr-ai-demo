@@ -12,7 +12,7 @@ import voice_agent
 from database import initialise, row
 from seed_data import ensure_warehouse_stock, reset_demo_data
 
-APP_VERSION = "2026.12.06.1"
+APP_VERSION = "2026.12.06.2"
 
 
 def load_local_env():
@@ -110,11 +110,12 @@ def create_app(test_config=None):
         writer = csv.writer(output)
         writer.writerow(["Quote", "Requested part", "Quantity", "Part number", "SKU", "Status", "Unit price ex GST", "Reason"])
         for line in detail["lines"]:
+            quoted = line["quoted"]
             writer.writerow([detail["quote_number"], line["requested_description"], line["quantity"],
                              line["candidate_part_number"] or "", line["sku"] or "",
-                             "QUOTED" if line["included"] else "NOT SUPPLIED",
-                             line["adjusted_price"] if line["included"] else "",
-                             line["resolution_note"] if not line["included"] else line["evidence"]])
+                             "QUOTED" if quoted else line["line_status"].replace("_", " "),
+                             line["adjusted_price"] if quoted else "",
+                             line["evidence"] if quoted else (line["resolution_note"] or line["evidence"])])
         response = Response(output.getvalue(), mimetype="text/csv")
         response.headers["Content-Disposition"] = f'attachment; filename="{detail["quote_number"]}.csv"'
         return response
