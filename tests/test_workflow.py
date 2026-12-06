@@ -457,7 +457,7 @@ class ErasrWorkflowTests(unittest.TestCase):
         status = self.client.get("/api/email-agent").get_json()["data"]
         self.assertFalse(status["configuration"]["gmail_configured"])
         self.assertFalse(status["configuration"]["gemini_configured"])
-        self.assertEqual(status["configuration"]["delivery_mode"], "draft")
+        self.assertEqual(status["configuration"]["delivery_mode"], "send")
 
     def test_complete_email_is_extracted_into_real_quote_intake(self):
         message = self.post("/api/email-agent/sample", {"kind": "complete"})
@@ -613,15 +613,45 @@ class ErasrWorkflowTests(unittest.TestCase):
                           "reason": "No stock at the requested warehouse"}],
             "subtotal": 132.0, "gst": 13.2, "total": 145.2, "employee_note": "",
         }
-        with patch.object(email_agent, "configuration", return_value={"gmail_configured": True}), \
-             patch.object(email_agent, "send_gmail", return_value="Message sent") as sender:
+        with patch.object(email_agent, "configuration", return_value={"gmail_configured": True, "delivery_mode": "send"}), \
+             patch.object(email_agent, "_gemini_quote_copy", return_value={
+                 "opening": "Your requested quotation is ready.",
+                 "closing": "Reply if you have any questions.",
+             }), \
+             patch.object(email_agent, "send_gmail", return_value="GMAIL_SENT") as sender:
             delivery = email_agent.handle_approved_quote(quote["id"], response)
         self.assertEqual(delivery["action"], "QUOTE_SENT")
+        self.assertEqual(delivery["copy_provider"], "Gemini quote email")
         body = sender.call_args.args[2]
         self.assertIn("radiator", body)
         self.assertIn("Unavailable requested items (not priced)", body)
         self.assertIn("cooling fan", body)
         self.assertIn("unavailable and not priced", body)
+
+    def test_email_quote_can_be_kept_as_draft_without_affecting_other_sources(self):
+        message = self.post("/api/email-agent/sample", {"kind": "complete"})
+        self.post("/api/fetch")
+        quote = row("SELECT * FROM quotes WHERE source_request_id=?", (message["source_request_id"],))
+        response = {
+            "quote_number": quote["quote_number"],
+            "lines": [{"description": "radiator", "quantity": 1, "part_number": "RAD-AUTO-001",
+                       "sku": "ERP-RAD-AUTO-001", "price_ex_gst": 132.0}],
+            "excluded": [], "subtotal": 132.0, "gst": 13.2, "total": 145.2, "employee_note": "",
+        }
+        with patch.object(email_agent, "configuration", return_value={"gmail_configured": True, "delivery_mode": "draft"}), \
+             patch.object(email_agent, "_gemini_quote_copy", return_value=None), \
+             patch.object(email_agent, "create_gmail_draft", return_value="GMAIL_DRAFT_CREATED") as drafter, \
+             patch.object(email_agent, "send_gmail") as sender:
+            delivery = email_agent.handle_approved_quote(quote["id"], response)
+        self.assertEqual(delivery["action"], "QUOTE_DRAFTED")
+        drafter.assert_called_once()
+        sender.assert_not_called()
+
+        partscheck = self.quote_for_external_id("PC-48024")
+        with patch.object(email_agent, "send_gmail") as sender:
+            untouched = email_agent.handle_approved_quote(partscheck["id"], response)
+        self.assertEqual(untouched["action"], "LOCAL_RECORD")
+        sender.assert_not_called()
 
 
 if __name__ == "__main__":
