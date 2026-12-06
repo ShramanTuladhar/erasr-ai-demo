@@ -12,7 +12,7 @@ import voice_agent
 from database import initialise, row
 from seed_data import ensure_warehouse_stock, reset_demo_data
 
-APP_VERSION = "2026.12.07.2"
+APP_VERSION = "2026.12.07.3"
 
 
 def load_local_env():

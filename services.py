@@ -177,7 +177,7 @@ def _precheck_quote(conn, quote_id):
     exceptions=0
     lines=conn.execute("SELECT * FROM quote_lines WHERE quote_id=? ORDER BY id",(quote_id,)).fetchall()
     for line in lines:
-        result=_process_line(conn,quote,source,customer,line,apply_pricing=True)
+        result=_process_line(conn,quote,source,customer,line,apply_pricing=False)
         assignments=", ".join(f"{key}=?" for key in result)
         not_sold=result["line_status"]=="NOT_SOLD"
         resolution="Not sold by this business — no configured catalogue range" if not_sold else ""
@@ -187,7 +187,7 @@ def _precheck_quote(conn, quote_id):
     conn.execute("UPDATE quotes SET stage='QUOTES',processing_status='AWAITING_VERIFICATION',processed_at=?,owner_status='NOT_READY' WHERE id=?",
                  (now_iso(),quote_id))
     totals=recalculate_quote(conn,quote_id)
-    event(conn,quote_id,"PRECHECK_COMPLETED",f"Catalogue, fitment, inventory and customer pricing completed; {len(lines)-exceptions} available line(s), {exceptions} exception(s).")
+    event(conn,quote_id,"PRECHECK_COMPLETED",f"Catalogue, fitment and inventory checks completed; {len(lines)-exceptions} available line(s), {exceptions} exception(s). Pricing is pending initial approval.")
     return {"available":len(lines)-exceptions,"exceptions":exceptions,"totals":totals}
 
 def recalculate_quote(conn, quote_id):
@@ -213,9 +213,9 @@ def process_pending_quotes():
             result=_precheck_quote(conn,quote["id"])
             exceptions+=result["exceptions"]
             processed.append(quote["quote_number"])
-            steps=["Identifying vehicle","Searching parts catalogue","Checking part compatibility","Matching company inventory","Applying rebate and customer pricing"]
+            steps=["Identifying vehicle","Searching parts catalogue","Checking part compatibility","Matching company inventory"]
             activity.append({"quote":quote["quote_number"],"index":position,"total":len(quotes),"steps":steps,
-                             "outcome":f"{result['available']} priced line(s) awaiting verification","totals":result["totals"]})
+                             "outcome":f"{result['available']} available line(s) awaiting verification; pricing pending","totals":result["totals"]})
     return {"processed":len(processed),"quote_numbers":processed,"exceptions":exceptions,"activity":activity}
 
 
@@ -234,7 +234,7 @@ def verify_quote_lines(quote_id, selected_line_ids):
         customer=conn.execute("SELECT * FROM customers WHERE id=?",(source["customer_id"],)).fetchone()
         lines=conn.execute("""SELECT ql.*,sl.quantity,sl.description FROM quote_lines ql
                               JOIN source_lines sl ON sl.id=ql.source_line_id WHERE ql.quote_id=? ORDER BY ql.id""",(quote_id,)).fetchall()
-        eligible={line["id"] for line in lines if line["included"] and line["line_status"]=="READY" and line["adjusted_price"] is not None}
+        eligible={line["id"] for line in lines if line["included"] and line["line_status"]=="READY"}
         invalid=selected-eligible
         if invalid:
             raise ValueError("One or more selected parts are no longer available. Refresh the quote and verify again.")
@@ -245,13 +245,11 @@ def verify_quote_lines(quote_id, selected_line_ids):
                 if not inventory or not inventory["sku"] or inventory["stock"]<line["quantity"]:
                     raise ValueError(f"{line['description']} is no longer available in the required quantity.")
                 price,rule=_price(conn,customer,inventory)
-                existing_price=line["adjusted_price"] if line["adjusted_price"] is not None else float(price)
-                original_price=line["original_price"] if line["original_price"] is not None else float(price)
                 verified_line_status="PRICE_OVERRIDE_REVIEW" if line["line_status"]=="PRICE_OVERRIDE_REVIEW" else "READY"
                 conn.execute("""UPDATE quote_lines SET included=1,verification_status='APPROVED',verification_note='Confirmed for pricing during initial verification',
                                  verified_at=?,stock=?,eta=?,cost=?,original_price=?,adjusted_price=?,line_status=?,
                                  evidence=evidence||?,resolution_note='',resolved_at=NULL WHERE id=?""",
-                             (verified_at,inventory["stock"],inventory["eta"],inventory["cost"],original_price,existing_price,verified_line_status,
+                             (verified_at,inventory["stock"],inventory["eta"],inventory["cost"],float(price),float(price),verified_line_status,
                               f" Initial human verification approved this line. Current pricing retained; base rule: {rule}.",line["id"]))
             else:
                 reason=("Employee marked this line unavailable during initial verification" if line["line_status"]=="READY"
@@ -353,13 +351,9 @@ def confirm_line_available(quote_id,line_id,confirmed_quantity,note):
         new_stock=max(previous,confirmed_quantity)
         conn.execute("UPDATE inventory SET stock=?,eta='Ready for dispatch' WHERE id=?",(new_stock,inventory["id"]))
         original_price=adjusted_price=None
-        pricing_copy=" Manual price entry is required before this line can be quoted."
-        if quote["stage"]=="QUOTES":
-            source=conn.execute("SELECT * FROM source_requests WHERE id=?",(quote["source_request_id"],)).fetchone()
-            customer=conn.execute("SELECT * FROM customers WHERE id=?",(source["customer_id"],)).fetchone()
-            price,rule=_price(conn,customer,inventory)
-            original_price=adjusted_price=float(price)
-            pricing_copy=f" Initial pricing applied using {rule}."
+        pricing_copy=(" Pricing will be calculated after initial approval."
+                      if quote["stage"]=="QUOTES" else
+                      " Manual price entry is required before this line can be quoted.")
         checked_at=now_iso()
         conn.execute("""UPDATE quote_lines SET included=1,stock=?,eta='Ready for dispatch',line_status='READY',
                          original_price=?,adjusted_price=?,verification_status='PENDING',verification_note=?,
@@ -451,10 +445,13 @@ def select_candidate(quote_id,line_id,part_number):
         inventory=conn.execute("SELECT * FROM inventory WHERE part_number=?",(part_number,)).fetchone()
         if not inventory or not inventory["sku"]: raise ValueError("Candidate has no exact ERP SKU mapping.")
         line_status="READY" if inventory["stock"]>=source_line["quantity"] else "OUT_OF_STOCK"
-        if quote["stage"] in ("QUOTES","PRICED") and inventory["stock"]>=source_line["quantity"]:
+        if quote["stage"]=="PRICED" and inventory["stock"]>=source_line["quantity"]:
             price,rule=_price(conn,customer,inventory)
             original_price=adjusted_price=float(price)
             pricing_copy="Pricing: "+rule+"."
+        elif quote["stage"]=="QUOTES" and inventory["stock"]>=source_line["quantity"]:
+            original_price=adjusted_price=None
+            pricing_copy="Pricing will be calculated after initial approval."
         elif quote["stage"] in ("QUOTES","PRICED"):
             original_price=adjusted_price=None
             pricing_copy="No price applied while this product is out of stock."
@@ -656,6 +653,7 @@ def quote_detail(quote_id):
 def dashboard_payload():
     quotes=rows("""SELECT q.*,s.source,s.external_id,s.repairer,s.vehicle_make,s.vehicle_model,s.vehicle_year,s.vin,s.registration,s.registration_state,s.required_by,s.received_at,
                   c.name customer_name,(SELECT COUNT(*) FROM quote_lines WHERE quote_id=q.id) part_count,
+                  (SELECT COUNT(*) FROM quote_lines WHERE quote_id=q.id AND included=1 AND line_status='READY' AND verification_status<>'NEEDS_ATTENTION') available_count,
                   (SELECT COUNT(*) FROM quote_lines WHERE quote_id=q.id AND included=1 AND line_status IN ('READY','PRICE_OVERRIDE_REVIEW') AND adjusted_price IS NOT NULL) priced_count,
                   (SELECT COUNT(*) FROM quote_lines WHERE quote_id=q.id AND included=1 AND (line_status NOT IN ('READY','PRICE_OVERRIDE_REVIEW') OR verification_status='NEEDS_ATTENTION')) unresolved_count,
                   (SELECT COUNT(*) FROM quote_lines WHERE quote_id=q.id AND NOT (included=1 AND line_status IN ('READY','PRICE_OVERRIDE_REVIEW') AND adjusted_price IS NOT NULL)) not_supplied_count
