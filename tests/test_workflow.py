@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 TEST_DIR = tempfile.TemporaryDirectory()
@@ -60,7 +61,7 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertIn(b'id="manual-quote-form"', erasr_page)
         self.assertIn(b'id="available-form"', erasr_page)
         self.assertIn(b'id="warehouse-modal"', erasr_page)
-        self.assertIn(b'id="unavailable-parts-drawer"', erasr_page)
+        self.assertNotIn(b'id="unavailable-parts-drawer"', erasr_page)
         self.assertIn(b'DUE WITHIN 30 MIN', erasr_page)
         self.assertIn(b'TOTAL VALUE QUOTED', erasr_page)
         self.assertNotIn(b'Mark unavailable', erasr_page)
@@ -121,19 +122,22 @@ class ErasrWorkflowTests(unittest.TestCase):
         not_sold = next(line for line in lines if line["line_status"] == "NOT_SOLD")
         self.assertEqual(not_sold["description"], "ENG")
         self.assertEqual(services.category_for(not_sold["description"]), "complete engine")
-        self.assertEqual(not_sold["included"], 0)
+        self.assertEqual(not_sold["included"], 1)
+        self.assertIsNone(not_sold["adjusted_price"])
         self.assertIn("Not sold by this business", not_sold["resolution_note"])
 
-    def test_not_sold_part_can_be_brought_back_to_active_quote(self):
+    def test_not_sold_part_stays_visible_in_the_same_quote(self):
         self.post("/api/fetch")
         quote = self.quote_for_external_id("PC-48021")
         not_sold = row("SELECT * FROM quote_lines WHERE quote_id=? AND line_status='NOT_SOLD'", (quote["id"],))
-        self.post(f"/api/quotes/{quote['id']}/exclude", {"line_id": not_sold["id"], "excluded": False})
-        restored = row("SELECT * FROM quote_lines WHERE id=?", (not_sold["id"],))
-        self.assertEqual(restored["included"], 1)
-        self.assertEqual(restored["resolution_note"], "")
-        self.assertIn("Returned from Unavailable parts", restored["verification_note"])
-        self.assertTrue(row("SELECT * FROM events WHERE quote_id=? AND event_type='LINE_RESTORED'", (quote["id"],)))
+        self.assertEqual(not_sold["included"], 1)
+        ready_ids = [line["id"] for line in rows(
+            "SELECT * FROM quote_lines WHERE quote_id=? AND line_status='READY'", (quote["id"],))]
+        self.post(f"/api/quotes/{quote['id']}/verify", {"selected_line_ids": ready_ids})
+        retained = row("SELECT * FROM quote_lines WHERE id=?", (not_sold["id"],))
+        self.assertEqual(retained["included"], 1)
+        self.assertEqual(retained["line_status"], "NOT_SOLD")
+        self.assertIsNone(retained["adjusted_price"])
 
     def test_initial_verification_prices_only_selected_available_lines(self):
         self.post("/api/fetch")
@@ -147,8 +151,10 @@ class ErasrWorkflowTests(unittest.TestCase):
         selected = row("SELECT * FROM quote_lines WHERE id=?", (ready[0]["id"],))
         self.assertEqual(selected["verification_status"], "APPROVED")
         self.assertIsNotNone(selected["adjusted_price"])
-        self.assertTrue(all(not line["included"] for line in rows(
-            "SELECT * FROM quote_lines WHERE quote_id=? AND id<>?", (quote["id"], ready[0]["id"]))))
+        remaining = rows("SELECT * FROM quote_lines WHERE quote_id=? AND id<>?", (quote["id"], ready[0]["id"]))
+        self.assertTrue(all(line["included"] for line in remaining))
+        self.assertTrue(all(line["adjusted_price"] is None for line in remaining))
+        self.assertTrue(all(line["verification_status"] == "UNAVAILABLE" for line in remaining))
 
     def test_manual_phone_quote_runs_same_prepricing_filter(self):
         result = self.post("/api/quotes/manual", {
@@ -297,6 +303,29 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertEqual(row("SELECT stock FROM warehouse_stock WHERE part_number=? AND city='Melbourne'", (fan["candidate_part_number"],))["stock"], 3)
         self.assertTrue(row("SELECT * FROM events WHERE quote_id=? AND event_type='PART_CONFIRMED_AVAILABLE'", (quote["id"],)))
 
+    def test_priced_quote_requires_manual_price_after_stock_is_found(self):
+        self.fetch_and_process()
+        quote = self.quote_for_external_id("PC-48024")
+        self.assertEqual(quote["stage"], "PRICED")
+        fan = row("SELECT * FROM quote_lines WHERE quote_id=? AND line_status='OUT_OF_STOCK'", (quote["id"],))
+        self.post(f"/api/quotes/{quote['id']}/available", {
+            "line_id": fan["id"], "confirmed_quantity": 2,
+            "note": "Warehouse shelf check found two units",
+        })
+        available = row("SELECT * FROM quote_lines WHERE id=?", (fan["id"],))
+        self.assertEqual(available["line_status"], "READY")
+        self.assertIsNone(available["adjusted_price"])
+        detail = self.client.get(f"/api/quotes/{quote['id']}").get_json()["data"]
+        self.assertFalse(next(line for line in detail["lines"] if line["id"] == fan["id"])["quoted"])
+        self.post(f"/api/quotes/{quote['id']}/price", {
+            "line_id": fan["id"], "price": 185,
+            "reason": "Manual selling price after physical stock verification",
+        })
+        priced = self.client.get(f"/api/quotes/{quote['id']}").get_json()["data"]
+        restored = next(line for line in priced["lines"] if line["id"] == fan["id"])
+        self.assertTrue(restored["quoted"])
+        self.assertEqual(restored["adjusted_price"], 185.0)
+
     def test_out_of_stock_popup_shows_local_eta_and_interstate_stock(self):
         self.post("/api/fetch")
         quote = self.quote_for_external_id("PC-48024")
@@ -323,7 +352,8 @@ class ErasrWorkflowTests(unittest.TestCase):
             "reason": "Physical shelf check confirmed zero stock",
         })
         saved = row("SELECT * FROM quote_lines WHERE id=?", (unavailable["id"],))
-        self.assertEqual(saved["included"], 0)
+        self.assertEqual(saved["included"], 1)
+        self.assertIsNone(saved["adjusted_price"])
         self.assertEqual(saved["resolution_note"], "Physical shelf check confirmed zero stock")
         self.assertIsNotNone(saved["resolved_at"])
         supply = self.client.get("/api/supply").get_json()["data"]
@@ -331,7 +361,7 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.post(f"/api/quotes/{quote['id']}/finalise")
         result = self.post(f"/api/quotes/{quote['id']}/approve-send", {"confirmed": True})
         self.assertEqual(len(result["lines"]), 1)
-        self.assertEqual(result["excluded"][0]["status"], "NOT_SUPPLIED")
+        self.assertEqual(result["excluded"][0]["status"], "OUT_OF_STOCK")
         self.assertEqual(result["excluded"][0]["reason"], "Physical shelf check confirmed zero stock")
         self.assertTrue(row("SELECT * FROM events WHERE quote_id=? AND event_type='PART_CONFIRMED_UNAVAILABLE'", (quote["id"],)))
 
@@ -376,8 +406,9 @@ class ErasrWorkflowTests(unittest.TestCase):
         saved = row("SELECT * FROM quotes WHERE id=?", (quote["id"],))
         self.assertEqual(saved["stage"], "COMPLETED")
         self.assertEqual(row("SELECT included FROM quote_lines WHERE id=?", (eligible[0]["id"],))["included"], 1)
-        self.assertTrue(all(not line["included"] for line in rows(
-            "SELECT * FROM quote_lines WHERE quote_id=? AND id<>?", (quote["id"], eligible[0]["id"]))))
+        remaining = rows("SELECT * FROM quote_lines WHERE quote_id=? AND id<>?", (quote["id"], eligible[0]["id"]))
+        self.assertTrue(all(line["included"] for line in remaining))
+        self.assertTrue(all(line["adjusted_price"] is None for line in remaining))
 
     def test_completed_state_persists_across_new_client(self):
         self.fetch_and_process()
@@ -554,6 +585,28 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertEqual(result["email_delivery"]["action"], "QUOTE_READY_LOCAL")
         saved = row("SELECT * FROM email_messages WHERE id=?", (message["id"],))
         self.assertEqual(saved["status"], "QUOTE_READY_LOCAL")
+
+    def test_configured_email_sends_priced_and_unavailable_lines_together(self):
+        message = self.post("/api/email-agent/sample", {"kind": "complete"})
+        self.post("/api/fetch")
+        quote = row("SELECT * FROM quotes WHERE source_request_id=?", (message["source_request_id"],))
+        response = {
+            "quote_number": quote["quote_number"],
+            "lines": [{"description": "radiator", "part_number": "RAD-AUTO-001",
+                       "sku": "ERP-RAD-AUTO-001", "price_ex_gst": 132.0}],
+            "excluded": [{"description": "cooling fan", "status": "OUT_OF_STOCK",
+                          "reason": "No stock at the requested warehouse"}],
+            "subtotal": 132.0, "gst": 13.2, "total": 145.2, "employee_note": "",
+        }
+        with patch.object(email_agent, "configuration", return_value={"gmail_configured": True}), \
+             patch.object(email_agent, "send_gmail", return_value="Message sent") as sender:
+            delivery = email_agent.handle_approved_quote(quote["id"], response)
+        self.assertEqual(delivery["action"], "QUOTE_SENT")
+        body = sender.call_args.args[2]
+        self.assertIn("radiator", body)
+        self.assertIn("Unavailable requested items (not priced)", body)
+        self.assertIn("cooling fan", body)
+        self.assertIn("unavailable and not priced", body)
 
 
 if __name__ == "__main__":
