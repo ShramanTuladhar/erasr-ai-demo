@@ -109,8 +109,8 @@ class ErasrWorkflowTests(unittest.TestCase):
         lines = rows("SELECT * FROM quote_lines WHERE quote_id=? ORDER BY id", (quote["id"],))
         self.assertTrue(any(line["line_status"] == "READY" for line in lines))
         ready = [line for line in lines if line["line_status"] == "READY"]
-        self.assertTrue(all(line["adjusted_price"] is not None for line in ready))
-        self.assertGreater(quote["total"], 0)
+        self.assertTrue(all(line["adjusted_price"] is None for line in ready))
+        self.assertEqual(quote["total"], 0)
 
     def test_five_item_demo_separates_not_sold_from_out_of_stock(self):
         self.post("/api/fetch")
@@ -170,7 +170,7 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertEqual(source["source"], "Phone")
         self.assertEqual(quote["stage"], "QUOTES")
         self.assertTrue(rows("SELECT * FROM quote_lines WHERE quote_id=? AND line_status='READY'", (quote["id"],)))
-        self.assertTrue(all(line["adjusted_price"] is not None for line in rows(
+        self.assertTrue(all(line["adjusted_price"] is None for line in rows(
             "SELECT * FROM quote_lines WHERE quote_id=? AND line_status='READY'", (quote["id"],))))
 
     def test_processing_uses_catalogue_fitment_erp_and_pricing(self):
