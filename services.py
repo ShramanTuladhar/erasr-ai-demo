@@ -523,7 +523,9 @@ def approve_and_send(quote_id,confirmed):
             if line["included"] and line["line_status"] in READY and line["adjusted_price"] is not None:
                 response_lines.append({"description":line["description"],"part_number":line["candidate_part_number"],"sku":line["sku"],
                                        "quantity":line["quantity"],"price_ex_gst":line["adjusted_price"],"stock":line["stock"],"eta":line["eta"]})
-        excluded=[{"description":line["description"],"status":line["line_status"],
+        excluded=[{"description":line["description"],"quantity":line["quantity"],
+                   "part_number":line["candidate_part_number"],"sku":line["sku"],
+                   "eta":line["eta"],"status":line["line_status"],
                    "reason":line["resolution_note"] or line["evidence"]} for line in lines
                   if not (line["included"] and line["line_status"] in READY and line["adjusted_price"] is not None)]
         response={"quote_number":quote["quote_number"],"channel":source["source"],"status":"SENT","sent_at":now_iso(),

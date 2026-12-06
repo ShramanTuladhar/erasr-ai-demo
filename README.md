@@ -82,7 +82,7 @@ To use a dedicated real Gmail demo mailbox:
 
 The default Gmail search is limited to unread messages with `QUOTE REQUEST` in the subject and uses `BODY.PEEK`, so syncing does not mark messages as read. Message IDs prevent duplicate intake.
 
-`GMAIL_DELIVERY_MODE=draft` is the safe default: clarification and approved quotation emails are saved as Gmail drafts. Setting it to `send` enables SMTP delivery, but only after the existing explicit owner-confirmation step in Erasr.
+`GMAIL_DELIVERY_MODE=send` transmits the final confirmation only after the existing explicit owner-approval step in Erasr. Gemini prepares the customer-friendly opening and closing, while Erasr inserts every requested line, exact price and unavailable status deterministically. Use `draft` to save final confirmations as Gmail drafts instead.
 
 No email password or Gemini API key is stored in SQLite, returned by an API endpoint, or displayed in the website.
 

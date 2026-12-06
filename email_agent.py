@@ -71,7 +71,7 @@ def configuration():
         "gmail_address": gmail_address or None,
         "gemini_configured": bool(gemini_key),
         "gemini_model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
-        "delivery_mode": os.getenv("GMAIL_DELIVERY_MODE", "draft").lower(),
+        "delivery_mode": os.getenv("GMAIL_DELIVERY_MODE", "send").lower(),
         "imap_search": os.getenv("GMAIL_IMAP_SEARCH", 'UNSEEN SUBJECT "QUOTE REQUEST"'),
     }
 
@@ -134,6 +134,38 @@ EMAIL:
         result = json.loads(response.read().decode("utf-8"))
     text = result["candidates"][0]["content"]["parts"][0]["text"]
     return _normalise_extraction(json.loads(text))
+
+
+def _gemini_quote_copy(sender_name, quote_number, priced_count, unavailable_count):
+    """Generate friendly wrapper copy while quote facts remain system-controlled."""
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key:
+        return None
+    model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model)}:generateContent"
+    prompt = f"""Write concise customer-facing wording for an Australian automotive parts quotation email.
+The recipient is {sender_name or 'the customer'} and the quote number is {quote_number}.
+There are {priced_count} priced item(s) and {unavailable_count} unavailable item(s).
+Return JSON with exactly two fields: opening and closing.
+The opening must say the quotation is ready and explain that unavailable items are shown but not priced.
+The closing should invite the customer to reply with questions.
+Do not add part names, prices, totals, delivery promises, availability claims, or any facts not supplied here."""
+    schema = {
+        "type": "object",
+        "properties": {"opening": {"type": "string"}, "closing": {"type": "string"}},
+        "required": ["opening", "closing"],
+    }
+    payload = {"contents": [{"parts": [{"text": prompt}]}],
+               "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": schema}}
+    request = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST")
+    with urllib.request.urlopen(request, timeout=35) as response:
+        result = json.loads(response.read().decode("utf-8"))
+    text = result["candidates"][0]["content"]["parts"][0]["text"]
+    copy = json.loads(text)
+    opening = _clean(copy.get("opening"))
+    closing = _clean(copy.get("closing"))
+    return {"opening": opening, "closing": closing} if opening and closing else None
 
 
 def _fallback_extract(subject, body):
@@ -497,14 +529,35 @@ def handle_approved_quote(quote_id, response):
                      JOIN quotes q ON q.source_request_id=s.id WHERE q.id=?""", (quote_id,))
     if not message:
         return {"action": "LOCAL_RECORD", "message": "This quotation did not originate from Gmail."}
-    lines = "\n".join(f"• {line['description']}: {line['part_number']} / {line['sku']} — A${line['price_ex_gst']:.2f} ex GST"
-                      for line in response["lines"])
-    unavailable = "\n".join(f"• {line['description']}: {line['status'].replace('_', ' ').title()} — unavailable and not priced — {line['reason']}"
-                            for line in response.get("excluded", []))
+    priced_lines = response["lines"]
+    unavailable_lines = response.get("excluded", [])
+    lines = "\n".join(
+        f"• {line['description']} (Qty {line.get('quantity', 1)}): {line['part_number']} / {line['sku']} — "
+        f"A${line['price_ex_gst']:.2f} ex GST — Available"
+        for line in priced_lines
+    ) or "• No items were priced."
+    unavailable = "\n".join(
+        f"• {line['description']} (Qty {line.get('quantity', 1)}): "
+        f"{line['status'].replace('_', ' ').title()} — unavailable and not priced"
+        f"{' — ' + str(line.get('reason')) if line.get('reason') else ''}"
+        for line in unavailable_lines
+    )
     unavailable_section = f"\nUnavailable requested items (not priced):\n{unavailable}\n" if unavailable else ""
+    provider = "Deterministic quote email"
+    copy = None
+    try:
+        copy = _gemini_quote_copy(message["sender_name"], response["quote_number"], len(priced_lines), len(unavailable_lines))
+        if copy:
+            provider = "Gemini quote email"
+    except Exception as exc:
+        provider = f"Deterministic quote email (Gemini error: {type(exc).__name__})"
+    opening = copy["opening"] if copy else "Your requested quotation is ready. Unavailable items are included below without a price."
+    closing = copy["closing"] if copy else "Please reply to this email if you have any questions about the quotation."
     body = f"""Hi {message['sender_name'] or 'there'},
 
-Please find our quotation below:
+{opening}
+
+Priced requested items:
 
 {lines}
 {unavailable_section}
@@ -515,20 +568,27 @@ Total inc. GST: A${response['total']:.2f}
 
 {response.get('employee_note') or ''}
 
+{closing}
+
 Kind regards,
 Erasr Parts"""
     subject = f"Quotation {response['quote_number']} — {message['subject']}"
     config = configuration()
     if not config["gmail_configured"]:
         action = "QUOTE_READY_LOCAL"
-        detail = "Quote email prepared locally; configure Gmail to create the real draft."
+        detail = "Quote email prepared locally; configure Gmail to deliver it."
     else:
         try:
-            create_action = send_gmail(message["sender_email"], subject, body, message["message_id"])
-            action, detail = "QUOTE_SENT", create_action
+            if config.get("delivery_mode") == "send":
+                create_action = send_gmail(message["sender_email"], subject, body, message["message_id"])
+                action, detail = "QUOTE_SENT", create_action
+            else:
+                create_action = create_gmail_draft(message["sender_email"], subject, body, message["message_id"])
+                action, detail = "QUOTE_DRAFTED", create_action
         except Exception as exc:
             action, detail = "QUOTE_READY_LOCAL", f"Gmail delivery failed: {exc}"
     with connection() as conn:
         conn.execute("UPDATE email_messages SET status=?,gmail_action=?,last_error=?,updated_at=? WHERE id=?",
                      (action, detail, None if action != "QUOTE_READY_LOCAL" else detail, now_iso(), message["id"]))
-    return {"action": action, "message": detail, "recipient": message["sender_email"], "subject": subject}
+    return {"action": action, "message": detail, "recipient": message["sender_email"],
+            "subject": subject, "copy_provider": provider}
