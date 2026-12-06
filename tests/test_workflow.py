@@ -60,11 +60,11 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertIn(b'id="create-quote-button"', erasr_page)
         self.assertIn(b'id="manual-quote-form"', erasr_page)
         self.assertIn(b'id="available-form"', erasr_page)
+        self.assertIn(b'id="unavailable-form"', erasr_page)
         self.assertIn(b'id="warehouse-modal"', erasr_page)
         self.assertNotIn(b'id="unavailable-parts-drawer"', erasr_page)
         self.assertIn(b'DUE WITHIN 30 MIN', erasr_page)
         self.assertIn(b'TOTAL VALUE QUOTED', erasr_page)
-        self.assertNotIn(b'Mark unavailable', erasr_page)
         self.assertNotIn(b'CUSTOMER RULE', erasr_page)
         self.assertIn(b'href="/inventory"', erasr_page)
         self.assertIn(b"Supplier Portal", self.client.get("/partscheck-demo").data)
@@ -317,6 +317,21 @@ class ErasrWorkflowTests(unittest.TestCase):
         self.assertIsNone(available["adjusted_price"])
         detail = self.client.get(f"/api/quotes/{quote['id']}").get_json()["data"]
         self.assertFalse(next(line for line in detail["lines"] if line["id"] == fan["id"])["quoted"])
+        self.post(f"/api/quotes/{quote['id']}/unavailable", {
+            "line_id": fan["id"],
+            "reason": "Shelf correction — unit allocated to another order",
+        })
+        unavailable_again = row("SELECT * FROM quote_lines WHERE id=?", (fan["id"],))
+        self.assertEqual(unavailable_again["line_status"], "UNAVAILABLE")
+        self.assertIsNone(unavailable_again["adjusted_price"])
+        self.assertIn("allocated to another order", unavailable_again["resolution_note"])
+        self.post(f"/api/quotes/{quote['id']}/available", {
+            "line_id": fan["id"], "confirmed_quantity": 2,
+            "note": "Second shelf check reconfirmed two free units",
+        })
+        available_again = row("SELECT * FROM quote_lines WHERE id=?", (fan["id"],))
+        self.assertEqual(available_again["line_status"], "READY")
+        self.assertIsNone(available_again["adjusted_price"])
         self.post(f"/api/quotes/{quote['id']}/price", {
             "line_id": fan["id"], "price": 185,
             "reason": "Manual selling price after physical stock verification",
